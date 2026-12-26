@@ -1,0 +1,1086 @@
+"""Visual checkpointing, 2x2 turnaround contact sheets, camera rig, and viewport tools.
+
+Key v2 features:
+- `turnaround_sheet`: renders a 2x2 contact sheet (FRONT / 3/4 / SIDE / BACK or ortho)
+  in `clay`, `wireframe` (TRUE quad edge flow via Geometry Nodes, NOT triangulated),
+  or `shaded` mode, using pure numpy + bpy.data.images (zero PIL dependency).
+- Exact FOV-based `fit_camera_distance` (fixes v1's 2x-too-far `rig fit=True` bug).
+- Always restores every temporary modifier, nodegroup, material, light, camera,
+  override, and render setting in a `try ... finally:` block.
+"""
+
+import math
+import os
+import tempfile
+import uuid
+
+import bpy
+import mathutils
+import numpy as np
+
+from .common import (
+    eval_world_bbox,
+    eval_world_bbox_corners,
+    eval_world_center,
+    resolve_camera,
+    resolve_targets,
+    scene_mesh_objects,
+)
+
+_FORMATS = {"PNG", "JPEG", "OPEN_EXR", "TIFF", "WEBP"}
+_SHADING_TYPES = {"WIREFRAME", "SOLID", "MATERIAL", "RENDERED"}
+_FOCUS_KEY = "bb_focus_target"
+
+# Compact 5x7 bitmap font (rows top-to-bottom) for tile labels
+_FONT_5X7 = {
+    "A": ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "B": ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
+    "C": ["01110", "10001", "10000", "10000", "10000", "10001", "01110"],
+    "D": ["11100", "10010", "10001", "10001", "10001", "10010", "11100"],
+    "E": ["11111", "10000", "10000", "11110", "10000", "10000", "11111"],
+    "F": ["11111", "10000", "10000", "11110", "10000", "10000", "10000"],
+    "G": ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
+    "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
+    "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
+    "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
+    "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
+    "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
+    "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
+    "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
+    "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
+    "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
+    "V": ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
+    "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "0": ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
+    "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+    "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+    "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+    "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+    "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+    "6": ["01110", "10000", "11110", "10001", "10001", "10001", "01110"],
+    "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+    "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+    "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+    "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+    "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
+}
+
+
+def _draw_label(canvas_topdown, text, x0, y0, scale=2):
+    """Draw a dark translucent badge + crisp white bitmap label onto a top-down RGBA array."""
+    text = text.upper()
+    ch, cw, _ = canvas_topdown.shape
+    pad = 4 * scale // 2
+    char_w = 6 * scale
+    tw = max(1, len(text) * char_w - scale)
+    th = 7 * scale
+    bx0 = max(0, x0)
+    by0 = max(0, y0)
+    bx1 = min(cw, bx0 + tw + 2 * pad)
+    by1 = min(ch, by0 + th + 2 * pad)
+    if bx1 > bx0 and by1 > by0:
+        region = canvas_topdown[by0:by1, bx0:bx1, :3]
+        canvas_topdown[by0:by1, bx0:bx1, :3] = region * 0.22 + np.array([0.05, 0.05, 0.07], dtype=np.float32) * 0.78
+        canvas_topdown[by0:by1, bx0:bx1, 3] = 1.0
+
+    cx = bx0 + pad
+    cy = by0 + pad
+    for ch_sym in text:
+        glyph = _FONT_5X7.get(ch_sym, _FONT_5X7[" "])
+        for ry, row in enumerate(glyph):
+            for rx, bit in enumerate(row):
+                if bit == "1":
+                    px0 = cx + rx * scale
+                    py0 = cy + ry * scale
+                    px1 = min(cw, px0 + scale)
+                    py1 = min(ch, py0 + scale)
+                    if px0 >= 0 and py0 >= 0 and px1 > px0 and py1 > py0:
+                        canvas_topdown[py0:py1, px0:px1, :] = 1.0
+        cx += char_w
+
+
+def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
+    """Stitch 4 equal-sized PNG tiles into a labeled 2x2 contact sheet using pure numpy."""
+    imgs = []
+    tiles_topdown = []
+    try:
+        for p in tile_paths:
+            im = bpy.data.images.load(p, check_existing=False)
+            imgs.append(im)
+            w, h = im.size[0], im.size[1]
+            arr = np.empty(w * h * 4, dtype=np.float32)
+            im.pixels.foreach_get(arr)
+            # Blender stores bottom-to-top; flip vertically for top-down composition
+            arr = arr.reshape((h, w, 4))[::-1, :, :].copy()
+            tiles_topdown.append(arr)
+
+        th, tw, _ = tiles_topdown[0].shape
+        out_w = tw * 2 + gap
+        out_h = th * 2 + gap
+        canvas = np.empty((out_h, out_w, 4), dtype=np.float32)
+        canvas[:, :, 0] = 0.06
+        canvas[:, :, 1] = 0.06
+        canvas[:, :, 2] = 0.075
+        canvas[:, :, 3] = 1.0
+
+        placements = [
+            (0, 0),
+            (0, tw + gap),
+            (th + gap, 0),
+            (th + gap, tw + gap),
+        ]
+        for tile, label, (ry, rx) in zip(tiles_topdown, labels, placements):
+            canvas[ry:ry + th, rx:rx + tw, :] = tile
+            _draw_label(canvas, label, rx + 8, ry + 8, scale=max(2, tw // 256))
+
+        # Flip back to Blender bottom-to-top order for save
+        out_img = bpy.data.images.new(f"_bb_sheet_{uuid.uuid4().hex[:6]}", width=out_w, height=out_h, alpha=True)
+        imgs.append(out_img)
+        out_img.pixels.foreach_set(canvas[::-1, :, :].ravel())
+        os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+        out_img.filepath_raw = out_path
+        out_img.file_format = 'PNG'
+        out_img.save()
+        return out_w, out_h
+    finally:
+        for im in imgs:
+            try:
+                bpy.data.images.remove(im)
+            except Exception:
+                pass
+
+
+# ── Engine & Cycles helpers ───────────────────────────────────────────────────
+
+def _available_engines():
+    scene = bpy.context.scene
+    names = set()
+    try:
+        names.update(e.identifier for e in type(scene.render).bl_rna.properties["engine"].enum_items)
+    except Exception:
+        pass
+    for cls in bpy.types.RenderEngine.__subclasses__():
+        bl_idname = getattr(cls, "bl_idname", None)
+        if bl_idname:
+            names.add(bl_idname)
+    names.add(scene.render.engine)
+    return sorted(names)
+
+
+def _cycles_preflight():
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        return {"addon_enabled": False, "gpu_devices_enabled": []}
+    prefs = addon.preferences
+    for refresh in ("refresh_devices", "get_devices"):
+        fn = getattr(prefs, refresh, None)
+        if fn is not None:
+            try:
+                fn()
+                break
+            except Exception:
+                pass
+    devices = [{"name": d.name, "type": d.type, "enabled": bool(d.use)} for d in getattr(prefs, "devices", [])]
+    gpu_on = [d["name"] for d in devices if d["enabled"] and d["type"] != 'CPU']
+    return {
+        "addon_enabled": True,
+        "compute_device_type": getattr(prefs, "compute_device_type", None),
+        "devices": devices,
+        "gpu_devices_enabled": gpu_on,
+    }
+
+
+def _ensure_cycles_gpu_if_available(scene):
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        scene.cycles.device = 'CPU'
+        return 'CPU'
+    prefs = addon.preferences
+    for backend in ('OPTIX', 'CUDA', 'HIP', 'METAL', 'ONEAPI'):
+        try:
+            prefs.compute_device_type = backend
+        except TypeError:
+            continue
+        for refresh in ("refresh_devices", "get_devices"):
+            fn = getattr(prefs, refresh, None)
+            if fn is not None:
+                try:
+                    fn()
+                    break
+                except Exception:
+                    pass
+        matching = [d for d in getattr(prefs, "devices", []) if d.type == backend]
+        if matching:
+            for d in prefs.devices:
+                d.use = (d.type == backend)
+            scene.cycles.device = 'GPU'
+            return backend
+    scene.cycles.device = 'CPU'
+    return 'CPU'
+
+
+# ── Exact FOV-based camera fitting ────────────────────────────────────────────
+
+def _union_eval_bounds(objs):
+    xs0, ys0, zs0, xs1, ys1, zs1 = [], [], [], [], [], []
+    all_corners = []
+    for o in objs:
+        bb = eval_world_bbox(o)
+        xs0.append(bb[0])
+        ys0.append(bb[1])
+        zs0.append(bb[2])
+        xs1.append(bb[3])
+        ys1.append(bb[4])
+        zs1.append(bb[5])
+        all_corners.extend(eval_world_bbox_corners(o))
+    lo = mathutils.Vector((min(xs0), min(ys0), min(zs0)))
+    hi = mathutils.Vector((max(xs1), max(ys1), max(zs1)))
+    center = (lo + hi) * 0.5
+    diag = (hi - lo).length
+    return center, diag, all_corners
+
+
+def _camera_basis_from_angles(azimuth_deg, elevation_deg):
+    """Return (dir_from_subject, forward_to_subject, right, up) vectors.
+
+    azimuth=0 is front (-Y looking toward +Y); azimuth=90 is right (+X looking toward -X).
+    """
+    az = math.radians(float(azimuth_deg))
+    el = math.radians(float(elevation_deg))
+    cos_el = math.cos(el)
+    dir_from_subj = mathutils.Vector((
+        math.sin(az) * cos_el,
+        -math.cos(az) * cos_el,
+        math.sin(el),
+    )).normalized()
+    forward = -dir_from_subj
+    world_up = mathutils.Vector((0.0, 0.0, 1.0))
+    if abs(forward.dot(world_up)) > 0.995:
+        world_up = mathutils.Vector((0.0, 1.0, 0.0))
+    right = forward.cross(world_up).normalized()
+    up = right.cross(forward).normalized()
+    return dir_from_subj, forward, right, up
+
+
+def _fov_half_tangents(cam_data, res_x, res_y):
+    aspect = float(res_x) / max(float(res_y), 1.0)
+    lens = max(float(cam_data.lens), 1.0)
+    sw = float(cam_data.sensor_width)
+    sh = float(cam_data.sensor_height)
+    fit = getattr(cam_data, "sensor_fit", "AUTO")
+    if fit == "HORIZONTAL" or (fit == "AUTO" and aspect >= 1.0):
+        tan_h = (sw * 0.5) / lens
+        tan_v = tan_h / aspect
+    else:
+        tan_v = (sh * 0.5) / lens
+        tan_h = tan_v * aspect
+    return tan_h, tan_v
+
+
+def fit_camera_distance(cam_data, corners, center, azimuth_deg, elevation_deg,
+                        res_x, res_y, fill=0.75):
+    """Exact projection distance so every bbox corner fits inside `fill` fraction of frame."""
+    _dir_from, forward, right, up = _camera_basis_from_angles(azimuth_deg, elevation_deg)
+    tan_h, tan_v = _fov_half_tangents(cam_data, res_x, res_y)
+    fill = max(0.2, min(0.95, float(fill)))
+
+    need = 0.05
+    for c in corners:
+        rel = c - center
+        rx = abs(rel.dot(right))
+        ry = abs(rel.dot(up))
+        rz = rel.dot(forward)  # >0 farther from cam, <0 closer to cam
+        need_h = rx / (fill * tan_h) - rz
+        need_v = ry / (fill * tan_v) - rz
+        need = max(need, need_h, need_v)
+    return max(need, 0.05)
+
+
+def _aim_object_at(obj, pos, target):
+    obj.location = pos
+    direction = target - pos
+    if direction.length < 1e-6:
+        direction = mathutils.Vector((0.0, 1.0, 0.0))
+    obj.rotation_euler = direction.to_track_quat('-Z', 'Y').to_euler()
+
+
+# ── Temporary Clay / True Quad-Wireframe / Studio Lights ──────────────────────
+
+def _make_clay_material(name="_BB_Clay", color=(0.52, 0.50, 0.46, 1.0), roughness=0.62):
+    mat = bpy.data.materials.new(name=name)
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    bsdf = nt.nodes.new('ShaderNodeBsdfPrincipled')
+    bsdf.inputs['Base Color'].default_value = color
+    bsdf.inputs['Roughness'].default_value = roughness
+    nt.links.new(bsdf.outputs['BSDF'], out.inputs['Surface'])
+    return mat
+
+
+def _make_wire_material(name="_BB_Wire", color=(0.05, 0.06, 0.08, 1.0)):
+    mat = bpy.data.materials.new(name=name)
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    emit = nt.nodes.new('ShaderNodeEmission')
+    emit.inputs['Color'].default_value = color
+    emit.inputs['Strength'].default_value = 1.0
+    nt.links.new(emit.outputs['Emission'], out.inputs['Surface'])
+    return mat
+
+
+def _build_quad_wire_nodegroup(clay_mat, wire_mat, radius):
+    ng = bpy.data.node_groups.new(f"_BB_QuadWire_{uuid.uuid4().hex[:6]}", 'GeometryNodeTree')
+    ng.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    ns = ng.nodes
+    ls = ng.links
+    gin = ns.new('NodeGroupInput')
+    gout = ns.new('NodeGroupOutput')
+    sm_clay = ns.new('GeometryNodeSetMaterial')
+    sm_clay.inputs['Material'].default_value = clay_mat
+    m2c = ns.new('GeometryNodeMeshToCurve')
+    circ = ns.new('GeometryNodeCurvePrimitiveCircle')
+    circ.inputs['Resolution'].default_value = 3
+    circ.inputs['Radius'].default_value = float(radius)
+    c2m = ns.new('GeometryNodeCurveToMesh')
+    sm_wire = ns.new('GeometryNodeSetMaterial')
+    sm_wire.inputs['Material'].default_value = wire_mat
+    join = ns.new('GeometryNodeJoinGeometry')
+
+    ls.new(gin.outputs[0], sm_clay.inputs['Geometry'])
+    ls.new(gin.outputs[0], m2c.inputs['Mesh'])
+    ls.new(m2c.outputs['Curve'], c2m.inputs['Curve'])
+    ls.new(circ.outputs['Curve'], c2m.inputs['Profile Curve'])
+    ls.new(c2m.outputs['Mesh'], sm_wire.inputs['Geometry'])
+    ls.new(sm_clay.outputs['Geometry'], join.inputs['Geometry'])
+    ls.new(sm_wire.outputs['Geometry'], join.inputs['Geometry'])
+    ls.new(join.outputs['Geometry'], gout.inputs[0])
+    return ng
+
+
+def _spawn_studio_rig(scene, center, diag):
+    """Create temporary soft 3-point AREA studio lights scaled to subject diagonal."""
+    created = []
+    r = max(diag * 2.2, 0.8)
+    specs = [
+        ("Key", 38.0, 42.0, r, 1.0, (1.0, 0.96, 0.92), 18.0 * r * r),
+        ("Fill", -52.0, 22.0, r * 1.15, 1.4, (0.86, 0.92, 1.0), 7.5 * r * r),
+        ("Rim", 155.0, 35.0, r * 1.05, 0.9, (0.95, 0.97, 1.0), 11.0 * r * r),
+    ]
+    for label, az, el, dist, size_scale, col, energy in specs:
+        ld = bpy.data.lights.new(name=f"_BB_{label}", type='AREA')
+        ld.energy = energy
+        ld.color = col
+        ld.size = max(diag * 0.85 * size_scale, 0.35)
+        lo = bpy.data.objects.new(name=f"_BB_{label}", object_data=ld)
+        scene.collection.objects.link(lo)
+        dir_from, _, _, _ = _camera_basis_from_angles(az, el)
+        _aim_object_at(lo, center + dir_from * dist, center)
+        created.append(lo)
+    return created
+
+
+def _make_neutral_world():
+    w = bpy.data.worlds.new(name=f"_BB_World_{uuid.uuid4().hex[:6]}")
+    if w.node_tree is None:
+        w.use_nodes = True
+    nt = w.node_tree
+    bg = next((n for n in nt.nodes if n.type == 'BACKGROUND'), None)
+    if bg is not None:
+        bg.inputs['Color'].default_value = (0.14, 0.145, 0.16, 1.0)
+        bg.inputs['Strength'].default_value = 0.85
+    return w
+
+
+def _pick_render_engine(scene, requested_engine=None):
+    if requested_engine:
+        scene.render.engine = requested_engine
+        if requested_engine == 'CYCLES':
+            _ensure_cycles_gpu_if_available(scene)
+        return scene.render.engine
+    # Prefer Cycles GPU when available (super fast + clean material/clay parity on RTX);
+    # otherwise fall back to BLENDER_EEVEE.
+    avail = _available_engines()
+    if 'CYCLES' in avail:
+        scene.render.engine = 'CYCLES'
+        backend = _ensure_cycles_gpu_if_available(scene)
+        if backend != 'CPU':
+            return 'CYCLES'
+    if 'BLENDER_EEVEE' in avail:
+        scene.render.engine = 'BLENDER_EEVEE'
+        return 'BLENDER_EEVEE'
+    return scene.render.engine
+
+
+# ── Turnaround Contact Sheet ──────────────────────────────────────────────────
+
+def turnaround_sheet(params=None):
+    """Render a 2x2 turnaround contact sheet in clay, wireframe (true quad edges), or shaded."""
+    params = params or {}
+    style = (params.get("style") or "clay").lower().strip()
+    if style not in ("clay", "wireframe", "shaded"):
+        return {"error": f"style must be 'clay', 'wireframe', or 'shaded' (got {style!r})"}
+    wireframe_basis = (params.get("wireframe_basis") or "cage").lower().strip()
+    if wireframe_basis not in ("cage", "evaluated"):
+        return {"error": f"wireframe_basis must be 'cage' or 'evaluated' (got {wireframe_basis!r})"}
+    preset = (params.get("preset") or "standard").lower().strip()
+    if preset == "ortho":
+        angles = [
+            ("FRONT", 0.0, 4.0),
+            ("SIDE", 90.0, 4.0),
+            ("TOP", 0.0, 86.0),
+            ("3/4", 36.0, 26.0),
+        ]
+    else:
+        angles = [
+            ("FRONT", 0.0, 12.0),
+            ("3/4", 38.0, 24.0),
+            ("SIDE", 90.0, 12.0),
+            ("BACK", 180.0, 16.0),
+        ]
+
+    targets_param = params.get("targets")
+    if targets_param:
+        objs, err = resolve_targets(targets_param)
+        if err:
+            return {"error": err}
+        objs = [o for o in objs if o.type == 'MESH']
+    else:
+        objs = scene_mesh_objects()
+    if not objs:
+        return {"error": "No visible mesh objects to frame for turnaround"}
+
+    tile_size = max(128, min(1024, int(params.get("tile_size") or 512)))
+    lens = float(params.get("lens") or 50.0)
+    fill = float(params.get("fill") or 0.74)
+    samples = params.get("samples")
+    if samples is None:
+        samples = 16 if style in ("clay", "wireframe") else 32
+    samples = max(1, int(samples))
+
+    out_path = params.get("filepath")
+    if out_path:
+        out_path = os.path.abspath(os.path.expanduser(out_path))
+    else:
+        base_dir = os.path.expanduser("~/blender-designs/turnarounds")
+        os.makedirs(base_dir, exist_ok=True)
+        out_path = os.path.join(base_dir, f"turnaround_{style}_{uuid.uuid4().hex[:6]}.png")
+
+    scene = bpy.context.scene
+    vl = bpy.context.view_layer
+    center, diag, corners = _union_eval_bounds(objs)
+
+    # Save scene state to restore cleanly in finally
+    saved = {
+        "engine": scene.render.engine,
+        "rx": scene.render.resolution_x,
+        "ry": scene.render.resolution_y,
+        "rp": scene.render.resolution_percentage,
+        "fmt": scene.render.image_settings.file_format,
+        "filepath": scene.render.filepath,
+        "camera": scene.camera,
+        "world": scene.world,
+        "mat_override": vl.material_override,
+        "transparent": scene.render.film_transparent,
+        "cycles_samples": scene.cycles.samples if hasattr(scene, "cycles") else None,
+        "cycles_denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None,
+        "eevee_samples": scene.eevee.taa_render_samples if hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples") else None,
+    }
+    saved_lights_hide = []
+    saved_subsurf_mods = []
+    temp_objs = []
+    temp_mats = []
+    temp_ngs = []
+    temp_mods = []
+    temp_worlds = []
+    skipped_wire = []
+    tile_dir = tempfile.mkdtemp(prefix="bb_ta_")
+
+    try:
+        try:
+            engine = _pick_render_engine(scene, params.get("engine"))
+        except TypeError:
+            return {"error": f"render engine not available; available: {_available_engines()}"}
+
+        scene.render.resolution_x = tile_size
+        scene.render.resolution_y = tile_size
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'PNG'
+        scene.render.film_transparent = False
+        if engine == 'CYCLES':
+            scene.cycles.samples = samples
+            scene.cycles.use_denoising = True
+        elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+            scene.eevee.taa_render_samples = samples
+
+        # Temporary camera
+        cam_data = bpy.data.cameras.new(name="_BB_TACam")
+        cam_data.lens = lens
+        cam_data.clip_start = max(0.001, diag * 0.002)
+        cam_data.clip_end = max(100.0, diag * 100.0)
+        cam_obj = bpy.data.objects.new(name="_BB_TACam", object_data=cam_data)
+        scene.collection.objects.link(cam_obj)
+        temp_objs.append(cam_obj)
+        scene.camera = cam_obj
+
+        # Lighting & material overrides per style
+        has_lights = any(o.type == 'LIGHT' and not o.hide_render for o in scene.objects)
+        if style in ("clay", "wireframe"):
+            # Temporarily hide scene lights for clean neutral studio turnaround
+            for o in scene.objects:
+                if o.type == 'LIGHT' and not o.hide_render:
+                    saved_lights_hide.append((o, o.hide_render))
+                    o.hide_render = True
+            temp_objs.extend(_spawn_studio_rig(scene, center, diag))
+            tw = _make_neutral_world()
+            temp_worlds.append(tw)
+            scene.world = tw
+
+        if style == "clay":
+            clay_mat = _make_clay_material("_BB_Clay")
+            temp_mats.append(clay_mat)
+            vl.material_override = clay_mat
+        elif style == "wireframe":
+            clay_mat = _make_clay_material("_BB_WireClay", color=(0.76, 0.75, 0.72, 1.0), roughness=0.75)
+            wire_mat = _make_wire_material("_BB_WireLine", color=(0.04, 0.05, 0.07, 1.0))
+            temp_mats.extend([clay_mat, wire_mat])
+            if wireframe_basis == "cage":
+                # Temporarily disable SUBSURF/MULTIRES so wireframe shows crisp control-cage quads
+                for o in objs:
+                    for m in o.modifiers:
+                        if m.type in ('SUBSURF', 'MULTIRES') and (m.show_viewport or m.show_render):
+                            saved_subsurf_mods.append((m, bool(m.show_viewport), bool(m.show_render)))
+                            m.show_viewport = False
+                            m.show_render = False
+                bpy.context.view_layer.update()
+            base_radius = max(diag * (0.0018 if wireframe_basis == "cage" else 0.0013), 0.00028)
+            dg = bpy.context.evaluated_depsgraph_get()
+            for o in objs:
+                oe = o.evaluated_get(dg)
+                me = oe.to_mesh()
+                ecount = len(me.edges) if me is not None else 0
+                if me is not None:
+                    oe.to_mesh_clear()
+                if ecount > 80_000:
+                    skipped_wire.append(o.name)
+                    continue
+                scl = max(0.01, (abs(o.scale.x) + abs(o.scale.y) + abs(o.scale.z)) / 3.0)
+                ng = _build_quad_wire_nodegroup(clay_mat, wire_mat, base_radius / scl)
+                temp_ngs.append(ng)
+                mod = o.modifiers.new(name="_BB_QuadWire", type='NODES')
+                mod.node_group = ng
+                temp_mods.append((o, mod))
+        elif style == "shaded" and not has_lights:
+            temp_objs.extend(_spawn_studio_rig(scene, center, diag))
+
+        # Render 4 tiles
+        tile_paths = []
+        labels = []
+        for idx, (label, az, el) in enumerate(angles):
+            dist = fit_camera_distance(
+                cam_data, corners, center, az, el, tile_size, tile_size, fill=fill
+            )
+            dir_from, _, _, _ = _camera_basis_from_angles(az, el)
+            _aim_object_at(cam_obj, center + dir_from * dist, center)
+            tp = os.path.join(tile_dir, f"tile_{idx}.png")
+            scene.render.filepath = tp
+            bpy.ops.render.render(write_still=True)
+            tile_paths.append(tp)
+            labels.append(label)
+
+        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path)
+        res_out = {
+            "success": True,
+            "filepath": out_path,
+            "bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
+            "resolution": [out_w, out_h],
+            "tile_size": tile_size,
+            "style": style,
+            "preset": preset,
+            "engine": scene.render.engine,
+            "samples": samples,
+            "subjects": [o.name for o in objs],
+            "skipped_wireframe": skipped_wire,
+        }
+        if style == "wireframe":
+            res_out["wireframe_basis"] = wireframe_basis
+        return res_out
+    finally:
+        # Remove temporary modifiers first
+        for o, mod in temp_mods:
+            try:
+                o.modifiers.remove(mod)
+            except Exception:
+                pass
+        # Restore any temporarily disabled subsurf/multires modifiers
+        for m, prev_vp, prev_ren in saved_subsurf_mods:
+            try:
+                m.show_viewport = prev_vp
+                m.show_render = prev_ren
+            except Exception:
+                pass
+        # Restore hidden lights
+        for o, prev in saved_lights_hide:
+            try:
+                o.hide_render = prev
+            except Exception:
+                pass
+        # Restore scene state
+        vl.material_override = saved["mat_override"]
+        scene.camera = saved["camera"]
+        scene.world = saved["world"]
+        scene.render.engine = saved["engine"]
+        scene.render.resolution_x = saved["rx"]
+        scene.render.resolution_y = saved["ry"]
+        scene.render.resolution_percentage = saved["rp"]
+        scene.render.image_settings.file_format = saved["fmt"]
+        scene.render.filepath = saved["filepath"]
+        scene.render.film_transparent = saved["transparent"]
+        if saved["cycles_samples"] is not None:
+            scene.cycles.samples = saved["cycles_samples"]
+        if saved["cycles_denoise"] is not None:
+            scene.cycles.use_denoising = saved["cycles_denoise"]
+        if saved["eevee_samples"] is not None and hasattr(scene, "eevee"):
+            scene.eevee.taa_render_samples = saved["eevee_samples"]
+        # Remove temporary datablocks
+        for obj in temp_objs:
+            data = obj.data
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+            if data is not None:
+                try:
+                    if isinstance(data, bpy.types.Camera):
+                        bpy.data.cameras.remove(data)
+                    elif isinstance(data, bpy.types.Light):
+                        bpy.data.lights.remove(data)
+                except Exception:
+                    pass
+        for ng in temp_ngs:
+            try:
+                bpy.data.node_groups.remove(ng)
+            except Exception:
+                pass
+        for mat in temp_mats:
+            try:
+                bpy.data.materials.remove(mat)
+            except Exception:
+                pass
+        for tw in temp_worlds:
+            try:
+                bpy.data.worlds.remove(tw)
+            except Exception:
+                pass
+        try:
+            for fn in os.listdir(tile_dir):
+                os.remove(os.path.join(tile_dir, fn))
+            os.rmdir(tile_dir)
+        except Exception:
+            pass
+
+
+# ── Single Render ─────────────────────────────────────────────────────────────
+
+def render_to_file(params):
+    filepath = params.get("filepath")
+    if not filepath:
+        base_dir = os.path.expanduser("~/blender-designs/renders")
+        os.makedirs(base_dir, exist_ok=True)
+        filepath = os.path.join(base_dir, f"render_{uuid.uuid4().hex[:6]}.png")
+
+    scene = bpy.context.scene
+    vl = bpy.context.view_layer
+    cam, err = resolve_camera(params.get("camera"), scene)
+    if err:
+        return {"error": err}
+
+    style = (params.get("style") or "shaded").lower().strip()
+    wireframe_basis = (params.get("wireframe_basis") or "cage").lower().strip()
+    saved_cam = scene.camera
+    saved_override = vl.material_override
+    saved_subsurf_mods = []
+    temp_mats = []
+    temp_ngs = []
+    temp_mods = []
+    try:
+        scene.camera = cam
+        engine = params.get("engine")
+        if engine:
+            try:
+                scene.render.engine = engine
+                if engine == 'CYCLES':
+                    _ensure_cycles_gpu_if_available(scene)
+            except TypeError:
+                return {"error": f"render engine '{engine}' unavailable; available: {_available_engines()}"}
+
+        fmt = (params.get("format") or "PNG").upper()
+        if fmt not in _FORMATS:
+            return {"error": f"format must be one of {sorted(_FORMATS)}"}
+        scene.render.image_settings.file_format = fmt
+        if params.get("resolution_x") is not None:
+            scene.render.resolution_x = int(params["resolution_x"])
+        if params.get("resolution_y") is not None:
+            scene.render.resolution_y = int(params["resolution_y"])
+        scene.render.resolution_percentage = 100
+        if params.get("samples") is not None:
+            if scene.render.engine == 'CYCLES':
+                scene.cycles.samples = int(params["samples"])
+            elif hasattr(scene, "eevee") and hasattr(scene.eevee, "taa_render_samples"):
+                scene.eevee.taa_render_samples = int(params["samples"])
+        if params.get("transparent") is not None:
+            scene.render.film_transparent = bool(params["transparent"])
+
+        if style == "clay":
+            cm = _make_clay_material("_BB_ClaySingle")
+            temp_mats.append(cm)
+            vl.material_override = cm
+        elif style == "wireframe":
+            cm = _make_clay_material("_BB_WireClaySingle", color=(0.76, 0.75, 0.72, 1.0))
+            wm = _make_wire_material("_BB_WireLineSingle")
+            temp_mats.extend([cm, wm])
+            objs = scene_mesh_objects()
+            if wireframe_basis == "cage":
+                for o in objs:
+                    for m in o.modifiers:
+                        if m.type in ('SUBSURF', 'MULTIRES') and (m.show_viewport or m.show_render):
+                            saved_subsurf_mods.append((m, bool(m.show_viewport), bool(m.show_render)))
+                            m.show_viewport = False
+                            m.show_render = False
+                bpy.context.view_layer.update()
+            _, diag, _ = _union_eval_bounds(objs)
+            base_r = max(diag * (0.0018 if wireframe_basis == "cage" else 0.0013), 0.00028)
+            for o in objs:
+                scl = max(0.01, (abs(o.scale.x) + abs(o.scale.y) + abs(o.scale.z)) / 3.0)
+                ng = _build_quad_wire_nodegroup(cm, wm, base_r / scl)
+                temp_ngs.append(ng)
+                mod = o.modifiers.new(name="_BB_QuadWire", type='NODES')
+                mod.node_group = ng
+                temp_mods.append((o, mod))
+
+        ext = {"PNG": ".png", "JPEG": ".jpg", "OPEN_EXR": ".exr", "TIFF": ".tif", "WEBP": ".webp"}[fmt]
+        path = os.path.abspath(os.path.expanduser(filepath))
+        if not os.path.splitext(path)[1]:
+            path += ext
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        scene.render.filepath = path
+        bpy.ops.render.render(write_still=True)
+        if not os.path.isfile(path):
+            return {"error": f"render succeeded but no file at {path}"}
+        res_single = {
+            "success": True,
+            "filepath": path,
+            "bytes": os.path.getsize(path),
+            "resolution": [scene.render.resolution_x, scene.render.resolution_y],
+            "engine": scene.render.engine,
+            "style": style,
+            "camera": cam.name,
+        }
+        if style == "wireframe":
+            res_single["wireframe_basis"] = wireframe_basis
+        return res_single
+    finally:
+        for o, mod in temp_mods:
+            try:
+                o.modifiers.remove(mod)
+            except Exception:
+                pass
+        for m, prev_vp, prev_ren in saved_subsurf_mods:
+            try:
+                m.show_viewport = prev_vp
+                m.show_render = prev_ren
+            except Exception:
+                pass
+        vl.material_override = saved_override
+        scene.camera = saved_cam
+        for ng in temp_ngs:
+            try:
+                bpy.data.node_groups.remove(ng)
+            except Exception:
+                pass
+        for m in temp_mats:
+            try:
+                bpy.data.materials.remove(m)
+            except Exception:
+                pass
+
+
+# ── Accurate Rigging, Render Settings & Viewport Controls ─────────────────────
+
+def rig_around(params):
+    """Position+aim a camera or light around subject(s), with exact FOV-based fit=True."""
+    name = params.get("name") or params.get("rig") or params.get("camera")
+    subject = params.get("subject")
+    if not name or not subject:
+        return {"error": "rig requires both `rig` (object to move) and `subject` (target name/list/collection)"}
+    obj = bpy.data.objects.get(name)
+    if obj is None:
+        return {"error": f"Object '{name}' not found"}
+
+    subj_objs, err = resolve_targets(subject)
+    if err:
+        return {"error": err}
+    subj_objs = [o for o in subj_objs if o.type == 'MESH'] or subj_objs
+    center, diag, corners = _union_eval_bounds(subj_objs)
+
+    az = float(params.get("azimuth", 35.0))
+    el = float(params.get("elevation", 24.0))
+    fit = bool(params.get("fit", False))
+    fill = float(params.get("fill", 0.72))
+    scene = bpy.context.scene
+
+    if fit and obj.type == 'CAMERA':
+        dist = fit_camera_distance(
+            obj.data, corners, center, az, el,
+            scene.render.resolution_x, scene.render.resolution_y, fill=fill
+        )
+    elif fit:
+        dist = max(diag * 1.8, 0.5)
+    else:
+        dist = float(params.get("distance", 2.0))
+
+    dir_from, _, _, _ = _camera_basis_from_angles(az, el)
+    pos = center + dir_from * dist
+    _aim_object_at(obj, pos, center)
+    bpy.context.view_layer.update()
+
+    # Refresh DOF snapshot if this camera tracks a focus target
+    focus_note = None
+    if obj.type == 'CAMERA' and obj.get(_FOCUS_KEY):
+        ft = bpy.data.objects.get(obj.get(_FOCUS_KEY))
+        if ft is not None:
+            forward = (obj.matrix_world.to_3x3() @ mathutils.Vector((0, 0, -1))).normalized()
+            fdist = max(0.01, (mathutils.Vector(eval_world_center(ft)) - obj.matrix_world.translation).dot(forward))
+            obj.data.dof.focus_distance = fdist
+            focus_note = f"refreshed DOF on {ft.name} ({round(fdist, 3)}m)"
+
+    return {
+        "success": True,
+        "rigged": obj.name,
+        "subject": ", ".join(o.name for o in subj_objs),
+        "azimuth": az,
+        "elevation": el,
+        "distance": round(dist, 4),
+        "fit": fit,
+        "location": [round(x, 4) for x in obj.location],
+        "focus_note": focus_note,
+        "status_focus": obj.name,
+    }
+
+
+def render_settings(params=None):
+    scene = bpy.context.scene
+    r = scene.render
+    vs = scene.view_settings
+    out = {
+        "success": True,
+        "engine": r.engine,
+        "available_engines": _available_engines(),
+        "resolution": [r.resolution_x, r.resolution_y],
+        "format": r.image_settings.file_format,
+        "film_transparent": r.film_transparent,
+        "color": {
+            "view_transform": vs.view_transform,
+            "look": vs.look,
+            "exposure": round(vs.exposure, 4),
+            "gamma": round(vs.gamma, 4),
+        },
+    }
+    if r.engine == 'CYCLES' and hasattr(scene, "cycles"):
+        pre = _cycles_preflight()
+        out["cycles"] = {
+            "samples": scene.cycles.samples,
+            "device": scene.cycles.device,
+            "use_denoising": scene.cycles.use_denoising,
+            "denoiser": scene.cycles.denoiser,
+            "compute": pre,
+        }
+    elif hasattr(scene, "eevee"):
+        ev = scene.eevee
+        out["eevee"] = {
+            "samples": getattr(ev, "taa_render_samples", None),
+            "raytracing": getattr(ev, "use_raytracing", None),
+        }
+    return out
+
+
+def _find_view3d_context():
+    for window in bpy.context.window_manager.windows:
+        screen = window.screen
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                for region in area.regions:
+                    if region.type == 'WINDOW':
+                        return window, screen, area, region
+    return None, None, None, None
+
+
+def set_viewport_shading(params):
+    mode = (params.get("mode") or "MATERIAL").upper()
+    if mode not in _SHADING_TYPES:
+        return {"error": f"mode must be one of {sorted(_SHADING_TYPES)}"}
+    window, screen, area, region = _find_view3d_context()
+    if area is None:
+        return {"error": "No 3D viewport found (headless?)"}
+    space = next((s for s in area.spaces if s.type == 'VIEW_3D'), None)
+    if space is None:
+        return {"error": "No VIEW_3D space found"}
+    space.shading.type = mode
+    return {"success": True, "mode": mode}
+
+
+def set_viewport_angle(params):
+    angle = (params.get("angle") or "FRONT").upper()
+    window, screen, area, region = _find_view3d_context()
+    if area is None:
+        return {"error": "No 3D viewport found (headless?)"}
+    with bpy.context.temp_override(window=window, screen=screen, area=area, region=region):
+        if angle == "CAMERA":
+            bpy.ops.view3d.view_camera()
+        else:
+            bpy.ops.view3d.view_axis(type=angle)
+    return {"success": True, "angle": angle}
+
+
+def orbit_viewport(params):
+    window, screen, area, region = _find_view3d_context()
+    if area is None:
+        return {"error": "No 3D viewport found (headless?)"}
+    r3d = next((s.region_3d for s in area.spaces if s.type == 'VIEW_3D'), None)
+    if r3d is None:
+        return {"error": "Could not access 3D viewport region"}
+
+    azimuth = float(params.get("azimuth", 45.0))
+    elevation = float(params.get("elevation", 25.0))
+    distance = float(params.get("distance", 3.0))
+    target_name = params.get("target")
+    if target_name:
+        objs, err = resolve_targets(target_name)
+        if err:
+            return {"error": err}
+        center, diag, _ = _union_eval_bounds(objs)
+        tx, ty, tz = center.x, center.y, center.z
+        if params.get("auto_frame"):
+            distance = max(diag * 1.5, 0.3)
+    else:
+        tx = float(params.get("target_x", 0.0))
+        ty = float(params.get("target_y", 0.0))
+        tz = float(params.get("target_z", 0.0))
+
+    with bpy.context.temp_override(window=window, screen=screen, area=area, region=region):
+        bpy.ops.view3d.view_axis(type='FRONT')
+    r3d.view_perspective = 'PERSP'
+    r3d.view_location = mathutils.Vector((tx, ty, tz))
+    r3d.view_distance = distance
+    q_az = mathutils.Quaternion((0.0, 0.0, 1.0), math.radians(azimuth))
+    r3d.view_rotation = q_az @ r3d.view_rotation
+    q_el = mathutils.Quaternion((1.0, 0.0, 0.0), math.radians(-elevation))
+    r3d.view_rotation = r3d.view_rotation @ q_el
+    return {"success": True, "azimuth": azimuth, "elevation": elevation, "distance": round(distance, 3)}
+
+
+def set_active_camera(params):
+    name = params.get("camera") or params.get("name")
+    cam, err = resolve_camera(name)
+    if err:
+        return {"error": err}
+    bpy.context.scene.camera = cam
+    bpy.context.view_layer.update()
+    return {"success": True, "camera": cam.name, "active": True}
+
+
+def set_camera_lens(params):
+    cam, err = resolve_camera(params.get("camera") or params.get("name"))
+    if err:
+        return {"error": err}
+    lens = params.get("lens")
+    if lens is None:
+        return {"error": "'lens' (mm) is required"}
+    cam.data.lens = float(lens)
+    return {"success": True, "camera": cam.name, "lens": cam.data.lens}
+
+
+def set_camera_dof(params):
+    cam, err = resolve_camera(params.get("camera"))
+    if err:
+        return {"error": err}
+    dof = cam.data.dof
+    dof.use_dof = True
+    dof.focus_object = None
+    focus_obj_name = params.get("focus_object")
+    if focus_obj_name:
+        tgt = bpy.data.objects.get(focus_obj_name)
+        if tgt is None:
+            return {"error": f"focus_object '{focus_obj_name}' not found"}
+        forward = (cam.matrix_world.to_3x3() @ mathutils.Vector((0, 0, -1))).normalized()
+        dist = (mathutils.Vector(eval_world_center(tgt)) - cam.matrix_world.translation).dot(forward)
+        if dist <= 1e-4:
+            return {"error": f"'{tgt.name}' is behind camera '{cam.name}'"}
+        dof.focus_distance = float(dist)
+        cam[_FOCUS_KEY] = tgt.name
+    elif params.get("focus_distance") is not None:
+        dof.focus_distance = float(params["focus_distance"])
+        if _FOCUS_KEY in cam:
+            del cam[_FOCUS_KEY]
+    if params.get("aperture") is not None:
+        dof.aperture_fstop = float(params["aperture"])
+    return {
+        "success": True,
+        "camera": cam.name,
+        "focus_distance": round(float(dof.focus_distance), 4),
+        "aperture_fstop": round(float(dof.aperture_fstop), 2),
+        "focus_object": cam.get(_FOCUS_KEY),
+    }
+
+
+def dof_status(scene):
+    cam = scene.camera
+    if cam is None or cam.type != 'CAMERA' or not getattr(cam.data, "dof", None):
+        return None
+    dof = cam.data.dof
+    if not dof.use_dof:
+        return None
+    info = {
+        "camera": cam.name,
+        "focus_distance": round(float(dof.focus_distance), 4),
+        "aperture_fstop": round(float(dof.aperture_fstop), 2),
+    }
+    name = cam.get(_FOCUS_KEY)
+    if name:
+        info["focus_target"] = name
+        tgt = bpy.data.objects.get(name)
+        if tgt is None:
+            info["stale"] = True
+            info["missing_target"] = True
+        else:
+            forward = (cam.matrix_world.to_3x3() @ mathutils.Vector((0, 0, -1))).normalized()
+            cur = (mathutils.Vector(eval_world_center(tgt)) - cam.matrix_world.translation).dot(forward)
+            if cur > 1e-4 and abs(cur - float(dof.focus_distance)) > 0.001:
+                info["stale"] = True
+                info["current_m"] = round(cur, 4)
+    return info
+
+
+TOOLS = {
+    "turnaround_sheet": turnaround_sheet,
+    "render_to_file": render_to_file,
+    "rig_around": rig_around,
+    "render_settings": render_settings,
+    "set_viewport_shading": set_viewport_shading,
+    "set_viewport_angle": set_viewport_angle,
+    "orbit_viewport": orbit_viewport,
+    "set_active_camera": set_active_camera,
+    "set_camera_lens": set_camera_lens,
+    "set_camera_dof": set_camera_dof,
+}

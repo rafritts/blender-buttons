@@ -191,7 +191,7 @@ def mint_from_active_selection(name="", vertex_parent=False):
     # G209: the select ops store the selection on obj.data and drop back to OBJECT mode,
     # so the data is here — the old refusal was purely about MODE. Re-enter edit on the
     # selection's owner ourselves (exactly like every edit verb's target=) instead of
-    # bouncing the caller through a manual object op=mode dance.
+    # bouncing the caller through a manual mode switch dance.
     entered_edit = False
     if obj.mode != 'EDIT':
         if bpy.context.mode != 'OBJECT':
@@ -485,7 +485,7 @@ def mint_from_point(point, normal=None, name="", kind="point"):
 def mint_point_from_result(params, result):
     """G78 — if a read carried `as_handle=<name>`, mint a point handle at the read's own
     hit (`result['point']`). The keystone that makes a measured point actionable: a cast
-    can now feed `transform op=move_to handle=` / `aim_axis` / a `select` op by NAME. No-op
+    can now be resolved by name via `feel op=handles` or `bb.handle(name)`. No-op
     when as_handle is unset, the read failed, or there is no single point to mint."""
     name = (params.get("as_handle") or "").strip()
     if not name or not isinstance(result, dict) or not result.get("success"):

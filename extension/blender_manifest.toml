@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "blender_buttons"
-version = "0.2.0"
+version = "2.0.0"
 name = "Blender Buttons"
-tagline = "MCP bridge — lets an LLM drive Blender like a human would"
+tagline = "Phased bpy execution + perception, quality gates, and turnaround inspection for LLMs"
 maintainer = "Ryan Fritts <anvilsnare@gmail.com>"
 type = "add-on"
 

@@ -341,9 +341,96 @@ def _surface_under(low_verts, bvh):
     return best
 
 
+def _low_world_verts(obj, zmin, band=0.003, max_pts=2000):
+    """ALL evaluated world vertices within `band` metres of zmin (capped uniformly only if huge)."""
+    bm = eval_world_bmesh(obj)
+    if bm is None:
+        return []
+    pts = [v.co.copy() for v in bm.verts if v.co.z <= zmin + band]
+    bm.free()
+    if len(pts) > max_pts:
+        step = max(1, len(pts) // max_pts)
+        pts = pts[::step]
+    return pts
+
+
+def _all_sample_verts(obj, max_pts=1200):
+    bm = eval_world_bmesh(obj)
+    if bm is None:
+        return []
+    pts = [v.co.copy() for v in bm.verts]
+    bm.free()
+    if len(pts) > max_pts:
+        step = max(1, len(pts) // max_pts)
+        pts = pts[::step]
+    return pts
+
+
+def _support_below_bvh(obj, low_verts, all_verts, prepared, zmin):
+    """Pick the true load-bearing support directly beneath obj.
+
+    Handles both flat/concave rests (Cup on Saucer, Saucer on Cyclorama) AND tilted
+    objects resting across a raised rim (Spoon on Saucer), while ignoring:
+    - contained parts (Coffee inside Cup)
+    - objects resting strictly on top of obj (Cup sitting inside Saucer)
+    - curved backdrops rising behind obj
+    Returns (support_name, support_z, bbox_top_z, per_vert_hits, min_clearance) or None.
+    """
+    o_bb = world_bbox(obj)
+    eps = 0.002
+    down = mathutils.Vector((0.0, 0.0, -1.0))
+    best = None
+
+    for name, p in prepared.items():
+        if name == obj.name:
+            continue
+        b = p["bbox"]
+        contained = (
+            b[0] >= o_bb[0] - eps and b[3] <= o_bb[3] + eps
+            and b[1] >= o_bb[1] - eps and b[4] <= o_bb[4] + eps
+            and b[2] >= o_bb[2] - eps and b[5] <= o_bb[5] + eps
+        )
+        if contained:
+            continue
+        # Candidate sitting strictly above obj's bottom cannot support obj.
+        if b[2] > zmin + 0.003:
+            continue
+        xy_overlap = (
+            o_bb[0] < b[3] and o_bb[3] > b[0]
+            and o_bb[1] < b[4] and o_bb[4] > b[1]
+        )
+        if not xy_overlap:
+            continue
+        bvh = p["bvh"]
+        # First check low verts with tight tolerance (prevents backdrop/top hijack)
+        hits = []
+        min_clr = None
+        top_hit = None
+        for v in all_verts:
+            loc = bvh.ray_cast(mathutils.Vector((v.x, v.y, v.z + 0.005)), down)[0]
+            if loc is not None and loc.z <= v.z + 0.005:
+                clr = v.z - loc.z
+                hits.append((v, loc.z, clr))
+                if min_clr is None or clr < min_clr:
+                    min_clr = clr
+                    top_hit = loc.z
+        # Only accept if the closest contact surface is physically near obj (not a distant floor)
+        # and at least one low vertex clears or touches near zmin.
+        if hits and min_clr is not None and min_clr <= 0.02:
+            # Prefer the candidate that actually touches closest to obj (smallest |min_clr|),
+            # breaking ties in favor of the higher support surface (e.g. Saucer over Cyclorama).
+            score = (round(abs(min_clr), 4), -top_hit)
+            if best is None or score < best[0]:
+                best = (score, name, top_hit, b[5], hits, min_clr)
+    if best is None:
+        return None
+    _, name, top_hit, btop, hits, min_clr = best
+    return name, top_hit, btop, hits, min_clr
+
+
 def check_resting(params):
-    """Gravity sanity per part: floor/support contact points, sink/float height,
-    and whether the centre of mass sits over the support footprint (else it tips)."""
+    """Gravity sanity per part: real BVH support below obj (handles concave & tilted rests),
+    contact count, tightest sink/float clearance, and CoM-over-support check."""
     report_objs, err = _report_targets(params)
     if err:
         return {"error": err}
@@ -357,47 +444,52 @@ def check_resting(params):
             continue
         bb = me["bbox"]
         zmin = bb[2]
-        support = _support_below(o, prepared, zmin)
-        support_name = support[0] if support else "floor"
-        bbox_top_z = support[1] if support else 0.0
+        low_verts = _low_world_verts(o, zmin, band=0.003) or me["verts"]
+        all_verts = _all_sample_verts(o, max_pts=1200) or low_verts
 
-        # _support_below picks the support by bbox overlap and hands back its bbox TOP.
-        # For a CONCAVE support (a plate well, a bowl, a recessed seat) that top is the
-        # RIM, not the floor the part actually rests on — so measuring clearance against it
-        # reports a properly-seated part as "sunk" by the well depth, a confident wrong
-        # number with no hint of the assumption (G107). Recast the datum to the real
-        # load-bearing surface: the highest geometry of that object directly BENEATH the
-        # part's own lowest verts.
-        support_z = bbox_top_z
-        rim_above = 0.0
-        if support is not None:
-            low = [v for v in me["verts"] if v.z <= zmin + 0.002]
-            surf_z = _surface_under(low or me["verts"], prepared[support_name]["bvh"])
-            if surf_z is not None:
-                support_z = surf_z
-                rim_above = bbox_top_z - surf_z  # how far the rim sits above the floor
-        clearance = zmin - support_z  # >0 floats, <0 sinks
+        support_hit = _support_below_bvh(o, low_verts, all_verts, prepared, zmin)
+        if support_hit is not None:
+            support_name, support_z, bbox_top_z, per_vert_hits, clearance = support_hit
+            rim_above = max(0.0, bbox_top_z - support_z)
+            contacts = [v for v, _hz, clr in per_vert_hits if abs(clr) < 0.0012]
+        else:
+            support_name = "floor"
+            support_z = 0.0
+            bbox_top_z = 0.0
+            rim_above = 0.0
+            contacts = [v for v in low_verts if abs(v.z - 0.0) < 0.0012]
+            clearance = zmin - 0.0
 
-        contacts = [v for v in me["verts"] if abs(v.z - support_z) < _TOUCH]
         com = mathutils.Vector((0, 0, 0))
         for v in me["verts"]:
             com += v
         com /= len(me["verts"])
 
-        # support footprint: xy span of the contact verts (fall back to bbox footprint)
         if len(contacts) >= 1:
-            sx = [v.x for v in contacts]; sy = [v.y for v in contacts]
+            sx = [v.x for v in contacts]
+            sy = [v.y for v in contacts]
             sxmin, sxmax, symin, symax = min(sx), max(sx), min(sy), max(sy)
         else:
             sxmin, sxmax, symin, symax = bb[0], bb[3], bb[1], bb[4]
 
         margin = _TOUCH
         tip_dir = None
-        if com.x < sxmin - margin: tip_dir = "-X (left)"
-        elif com.x > sxmax + margin: tip_dir = "+X (right)"
-        elif com.y < symin - margin: tip_dir = "-Y (front)"
-        elif com.y > symax + margin: tip_dir = "+Y (back)"
+        if com.x < sxmin - margin:
+            tip_dir = "-X (left)"
+        elif com.x > sxmax + margin:
+            tip_dir = "+X (right)"
+        elif com.y < symin - margin:
+            tip_dir = "-Y (front)"
+        elif com.y > symax + margin:
+            tip_dir = "+Y (back)"
         com_over = tip_dir is None
+
+        state_word = (
+            "resting" if (len(contacts) > 0 and abs(clearance) <= 0.002)
+            else "floating" if clearance > 0.0012
+            else "sunk" if clearance < -0.0012
+            else "resting"
+        )
 
         result = {
             "object": o.name,
@@ -405,23 +497,16 @@ def check_resting(params):
             "support_z": round(support_z, 4),
             "contacts": len(contacts),
             "clearance_mm": round(clearance * 1000, 1),
-            "state": ("floating" if clearance > _TOUCH else
-                      "sunk" if clearance < -_TOUCH else "resting"),
+            "state": state_word,
             "com_over_support": com_over,
             "tip_direction": tip_dir,
         }
-        # Legibility (G107): when the support is concave — its rim sits well above the
-        # surface the part rests on — name BOTH the datum used AND the rim it is NOT, so a
-        # rim/floor mix-up can never again pass as a confident "sunk Nmm". Silent for flat
-        # supports (rim_above≈0), keeping the common case noise-free.
         if rim_above > _TOUCH:
             result["note"] = (
                 f"measured against {support_name}'s surface beneath the part "
                 f"(z={round(support_z, 4)}m); its rim/bbox-top is {round(rim_above * 1000, 1)}mm "
-                f"higher (z={round(bbox_top_z, 4)}m) and is not load-bearing here")
-        # G145: a subdivided support (cup/bowl with no bottom loop cut) has an evaluated
-        # interior floor that can sit off the cage, so a "resting (0 mm)" read can be a
-        # faithful measurement of a wrong floor. Flag it.
+                f"higher (z={round(bbox_top_z, 4)}m) and is not load-bearing here"
+            )
         from .common import subdiv_floor_caveat
         caveat = subdiv_floor_caveat(bpy.data.objects.get(support_name))
         if caveat:

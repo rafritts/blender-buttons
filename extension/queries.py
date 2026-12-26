@@ -70,6 +70,14 @@ def _non_mesh_summary(obj):
     return None
 
 
+def _particle_systems(obj):
+    out = []
+    for ps in getattr(obj, "particle_systems", []) or []:
+        st = ps.settings
+        out.append((ps.name, st.type, st.count))
+    return out
+
+
 def describe(params):
     """Describe an object in relational terms — what it rests on, what it's beside,
     and its dimensions. No raw world coordinates in the output."""
@@ -167,7 +175,6 @@ def describe(params):
     if posed:
         parts.insert(0, f"posed (evaluated geometry; center {posed_offset_mm}mm from rest)")
 
-    from .objects import _particle_systems
     psys = _particle_systems(obj)
     if psys:
         parts.append(f"{len(psys)} particle system(s): "

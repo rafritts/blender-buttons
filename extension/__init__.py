@@ -1,41 +1,6 @@
-"""Blender Buttons — MCP bridge that lets an LLM drive Blender like a human would.
+"""Blender Buttons v2 — phased bpy execution + perception, quality gates, and inspection."""
 
-This package is split into single-topic modules. To find a tool, look in the
-module whose name matches the tool family:
-
-  primitives.py   add_box / add_plane / add_cylinder / add_sphere / add_cone
-  curves.py       add_curve (live editable Bézier/NURBS/POLY curve datablock)
-  objects.py      select / delete / rename / duplicate / join / mode / info / profile / selection
-  transforms.py   nudge / resize / rotate / apply_transform / snap_to / snap_to_grid
-  queries.py      describe / distance_between / gap_between / is_aligned
-  relational.py   match_dimension / distribute_evenly
-  groups.py       group / parts_in / ungroup
-  finishes.py     add_modifier / modify_modifier /
-                  remove_modifier / list_modifiers / apply_modifiers
-  editmode.py     bevel / extrude / loop_cut / select_* / grow_selection / move/scale_vertices /
-                  delete_geometry / separate_selection / jitter_vertices / random_select /
-                  proportional_move / inflate_selection
-  rings.py        get_rings / select_ring(s) / scale_rings / taper_end / taper_section
-  fields.py       field — per-vertex p'=F(vars(p)) deformer over a selection (SPEC-13/G99)
-  fit.py          fit — describe a selection as parametric form (the inverse; SPEC-14/G100)
-  shading.py      shade_smooth / shade_flat / set_material (Principled BSDF)
-  lighting.py     add_light / modify_light / set_world_background / set_camera_dof
-  sculpt.py       sculpt_grab / inflate / draw / smooth / crease / pinch / flatten
-  viewport.py     view angle / shading mode / framing / orbit / camera positioning
-  shaders.py      material-slot + shading helpers
-  history.py      get_history / undo_steps / redo_steps / undo_to
-  designs.py      save_design / open_design / list_designs
-  status.py       get_scene_tree / get_blender_status
-  lint.py         find_coplanar_overlaps / validate_scene / check_mesh / audit_asset
-  introspect.py   check_contacts / check_resting / check_framing / trace_profile / diff_since
-
-Shared support:
-  state.py        port, server flags, request queue, history log, NO_LOG/NO_STATUS sets
-  common.py       world_bbox / world_center / nearby_objects / resolve_targets / activate / apply_scale
-  placement.py    `on=...` DSL — resolve_placement / describe_placement
-  server.py       dispatcher, socket server, queue processing
-  ui.py           Blender operators + panel
-"""
+import sys
 
 import bpy
 from bpy.app.handlers import persistent
@@ -45,20 +10,10 @@ from . import server, state, ui
 
 @persistent
 def _on_load_post(*_args):
-    """A file opened by hand (File > Open) replaces the scene without going through
-    any tool, leaving the history/undo/diff bookkeeping describing the dead scene
-    (gaps.md U11). Reset it on every load, the same reset new_scene does inline."""
     state.reset_history_state()
 
 
 def register():
-    # Dev hot-reload: Blender keeps an add-on's submodules cached in sys.modules across
-    # a disable→enable, so edited tool code wouldn't load without a full restart. Since
-    # register() runs on every enable, drop the package subtree and re-import it fresh
-    # here — a plain add-on toggle is then enough to pick up code changes. No-op on the
-    # first enable of a session (nothing cached yet); guarded so a bad reload can't brick
-    # the enable (falls back to the cached modules).
-    import sys
     global server, state, ui
     _stale = [m for m in list(sys.modules) if m.startswith(__name__ + ".")]
     if _stale:
@@ -67,56 +22,35 @@ def register():
                 del sys.modules[_m]
             from . import server as _s, state as _st, ui as _ui
             server, state, ui = _s, _st, _ui
-        except Exception as _e:                       # pragma: no cover
-            print(f"[blender_buttons] hot-reload failed, using cached modules: {_e}")
+        except Exception as _e:
+            print(f"[blender_buttons] hot-reload failed: {_e}")
 
     for cls in ui.CLASSES:
         bpy.utils.register_class(cls)
-    # SPEC-16: the human's GLOBAL validation override — the sledgehammer the agent is
-    # denied. Session-scoped (a WindowManager bool); while True the floor is down and
-    # every status block announces `validate: OFF` so blind-flow can never be silent.
+
     bpy.types.WindowManager.bb_validate_off = bpy.props.BoolProperty(
         name="Validation OFF",
-        description="Human override — disable the always-on validate floor scene-wide "
-                    "(e.g. a huge imported backdrop). Every block will say the floor is down.",
+        description="Disable the validate floor scene-wide for this session",
         default=False,
     )
-    # Instance discovery: a human-friendly name for THIS Blender, surfaced by `ping`
-    # so an agent listing running instances picks "torso-sculpt", not a bare port.
     bpy.types.WindowManager.bb_label = bpy.props.StringProperty(
         name="Label",
-        description="Human-friendly name for this Blender instance, shown when an "
-                    "agent lists running instances to choose which one to drive.",
+        description="Human-friendly name for this Blender instance",
         default="",
     )
-    # SPEC-16: load the cross-session telemetry that tunes the perceptual/validate bundles.
     try:
-        from . import validation
-        validation.load()
+        bpy.types.VIEW3D_MT_edit_mesh_context_menu.append(ui._draw_save_as_handle)
     except Exception:
         pass
-    # SPEC-07: right-click → Save as Handle in the edit-mode component context menu.
-    bpy.types.VIEW3D_MT_edit_mesh_context_menu.append(ui._draw_save_as_handle)
     if _on_load_post not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load_post)
-    # One MCP tool call == one undo step, so a long build needs deep undo history.
-    # Raise the limit (never lower it) so undo stays 1:1 with the log past the
-    # default 32 steps — the E1 disaster was 27 ops in.
     try:
         prefs = bpy.context.preferences.edit
         if prefs.undo_steps < 256:
             prefs.undo_steps = 256
     except Exception:
         pass
-    # Auto-start the command server (so this instance is immediately discoverable),
-    # unless the user opted out in the extension preferences.
-    auto_start = True
-    try:
-        auto_start = bpy.context.preferences.addons[__name__].preferences.auto_start
-    except (KeyError, AttributeError):
-        pass
-    if auto_start:
-        ui.start_server()
+    ui.start_server()
 
 
 def unregister():
@@ -129,20 +63,8 @@ def unregister():
         bpy.app.handlers.load_post.remove(_on_load_post)
     if bpy.app.timers.is_registered(server.process_queue):
         bpy.app.timers.unregister(server.process_queue)
-    # Stop action recording timer if the panel left it running.
-    try:
-        from . import collab as _collab
-        if _collab.is_recording():
-            _collab.stop_recording()
-        elif bpy.app.timers.is_registered(_collab._poll_operators):
-            bpy.app.timers.unregister(_collab._poll_operators)
-    except Exception:
-        pass
-    if hasattr(bpy.types.WindowManager, "bb_phase"):
-        del bpy.types.WindowManager.bb_phase  # legacy; removed from panel
-    if hasattr(bpy.types.WindowManager, "bb_validate_off"):
-        del bpy.types.WindowManager.bb_validate_off
-    if hasattr(bpy.types.WindowManager, "bb_label"):
-        del bpy.types.WindowManager.bb_label
+    for prop in ("bb_validate_off", "bb_label"):
+        if hasattr(bpy.types.WindowManager, prop):
+            delattr(bpy.types.WindowManager, prop)
     for cls in reversed(ui.CLASSES):
         bpy.utils.unregister_class(cls)

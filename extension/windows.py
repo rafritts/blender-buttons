@@ -1224,8 +1224,7 @@ def claim_candidate(params):
             prompt = (f"mirror twin exists: {twin['id']} ({twin['kind']}, "
                       f"{len(twin['verts'])} verts at {twin['token']})")
             if name:
-                prompt += (f" — claim it too: select op=claim "
-                           f"candidate={twin['id']} name=<its name>")
+                prompt += f" — claim it too with `look_window`/claim_candidate candidate={twin['id']}"
             result["twin_prompt"] = prompt
 
     push_undo(f"claim {cid or 'selection'}" + (f" as {name}" if name else ""))

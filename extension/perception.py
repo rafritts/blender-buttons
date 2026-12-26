@@ -235,7 +235,6 @@ def expansion_noop_reason(bm, direction="GROW"):
                     f"whole island(s) ({ks} of this mesh's {n_shells} separate "
                     f"shells, {size} verts) and expansion cannot cross between "
                     f"shells. Correct no-op, not a malfunction — to reach other "
-                    f"geometry, seed on another shell (select op=pick / in_sphere "
-                    f"/ by_axis)")
+                    f"geometry, select another shell in `exec` via `bmesh`")
     return ("no reachable neighbours changed state — if this is surprising, "
             "check the component mode and whether the region is walled off")
