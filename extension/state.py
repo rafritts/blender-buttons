@@ -21,6 +21,8 @@ PORT_MAX = 8785  # exclusive — 20 instance slots
 _request_queue = queue.Queue()
 _server_thread = None
 _running = False
+_active_job = None         # {"tool": str, "label": str, "started_at": float} while busy on main thread
+_last_ping_cache = {}      # snapshot updated on idle pings so busy pings respond off-thread
 
 _history = []
 _redo_stack = []
@@ -323,6 +325,8 @@ NO_LOG_TOOLS = {
     "ping",
     "get_scene_tree",
     "get_blender_status",
+    "get_selection",
+    "vram_audit",
     "inspect_object",
     "get_history",
     "undo_steps",
@@ -344,6 +348,7 @@ NO_LOG_TOOLS = {
     "look_window",
     "render_settings",
     "turnaround_sheet",
+    "calibrate_assets",
     "render_to_file",
     "list_designs",
     "new_scene",
@@ -377,6 +382,8 @@ NO_STATUS_TOOLS = {
     "ping",
     "get_scene_tree",
     "get_blender_status",
+    "get_selection",
+    "vram_audit",
     "inspect_object",
     "get_history",
     "mark_checkpoint",
@@ -393,6 +400,7 @@ NO_STATUS_TOOLS = {
     "look_window",
     "render_settings",
     "turnaround_sheet",
+    "calibrate_assets",
     "render_to_file",
     "exec_script",
     "describe",

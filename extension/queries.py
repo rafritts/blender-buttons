@@ -4,8 +4,9 @@ import math
 
 import bpy
 
-from .common import (eval_world_bmesh, material_summary, measurement_provenance,
-                     region_words, world_bbox, world_center)
+from .common import (eval_world_bmesh, is_collection_instance, iter_world_meshes,
+                     material_summary, measurement_provenance, region_words,
+                     scene_renderable_objects, world_bbox, world_center)
 
 
 def _base_mesh_world_center(obj):
@@ -58,6 +59,9 @@ def _non_mesh_summary(obj):
             s += f"; deforms {_trunc(deformed)}"
         return s
     if obj.type == 'EMPTY':
+        if is_collection_instance(obj):
+            mesh_cnt = sum(1 for _m, _mat in iter_world_meshes(obj))
+            return f"collection instance of '{obj.instance_collection.name}' ({mesh_cnt} meshes)"
         users = _users_of(obj)
         s = f"empty ({obj.empty_display_type.lower()})"
         s += f"; used by {_trunc(users)}" if users else "; not referenced"
@@ -104,8 +108,8 @@ def describe(params):
     if abs(zmin) < 1e-3:
         relations.append("standing on floor")
 
-    for o in bpy.context.scene.objects:
-        if o == obj or o.type != 'MESH':
+    for o in scene_renderable_objects():
+        if o == obj:
             continue
         o_xmin, o_ymin, o_zmin, o_xmax, o_ymax, o_zmax = world_bbox(o)
         xy_overlap = (xmin < o_xmax and xmax > o_xmin and ymin < o_ymax and ymax > o_ymin)
@@ -168,8 +172,10 @@ def describe(params):
 
     summary = _non_mesh_summary(obj)
     if summary is not None:
-        # Empties have no real geometry — the 0×0×0 size line is noise.
-        parts = relations + ([summary] if obj.type == 'EMPTY' else [dim_str, summary])
+        # Pure empties have no real geometry — drop the 0×0×0 size line.
+        # Collection instances DO have real geometry — keep dim_str.
+        drop_dims = obj.type == 'EMPTY' and not is_collection_instance(obj)
+        parts = relations + ([summary] if drop_dims else [dim_str, summary])
     else:
         parts = relations + [dim_str, mat_str]
     if posed:

@@ -21,10 +21,14 @@ from . import state
 from .common import (
     camera_coverage,
     eval_world_bmesh,
+    is_collection_instance,
     measurement_provenance,
+    object_bvh,
     region_words as _region_words,
     resolve_targets,
+    sample_world_vertices,
     scene_mesh_objects,
+    scene_renderable_objects,
     world_bbox,
     world_center,
 )
@@ -48,6 +52,21 @@ def _prepare(obj, cap=250):
     `closed` records whether the mesh is watertight (every edge has two faces), which
     decides the inside test: robust ray-parity for a closed solid, the nearest-face
     normal for an open shell (where 'inside' is only locally defined)."""
+    if is_collection_instance(obj):
+        bvh = object_bvh(obj, max_faces=120_000)
+        if bvh is None:
+            return None
+        vsample = sample_world_vertices(obj, max_pts=cap)
+        if not vsample:
+            return None
+        return {
+            "name": obj.name,
+            "bvh": bvh,
+            "verts": vsample,
+            "samples": vsample,
+            "bbox": world_bbox(obj),
+            "closed": False,
+        }
     bm = eval_world_bmesh(obj)
     if bm is None or not bm.verts:
         if bm:
@@ -122,15 +141,15 @@ def _bbox_separation(a, b):
 # ─────────────────────────── contacts (P4) ───────────────────────────
 
 def _report_targets(params):
-    """Resolve the report set: explicit targets, or every scene mesh. Returns
-    (objs, error)."""
+    """Resolve the report set: explicit targets, or every visible mesh/collection instance.
+    Returns (objs, error)."""
     targets = params.get("targets")
     if targets:
-        objs, err = resolve_targets(targets)
+        objs, err = resolve_targets(targets, include_instances=True)
         if err:
             return None, err
-        return [o for o in objs if o.type == 'MESH'], None
-    return scene_mesh_objects(), None
+        return [o for o in objs if o.type == 'MESH' or is_collection_instance(o)], None
+    return scene_renderable_objects(), None
 
 
 def _surface_gap(src, dst):
@@ -222,7 +241,7 @@ def check_contacts(params):
     report_objs, err = _report_targets(params)
     if err:
         return {"error": err}
-    prepared = {o.name: _prepare(o) for o in scene_mesh_objects()}
+    prepared = {o.name: _prepare(o) for o in scene_renderable_objects()}
     prepared = {k: v for k, v in prepared.items() if v is not None}
 
     results = []
@@ -343,6 +362,12 @@ def _surface_under(low_verts, bvh):
 
 def _low_world_verts(obj, zmin, band=0.003, max_pts=2000):
     """ALL evaluated world vertices within `band` metres of zmin (capped uniformly only if huge)."""
+    if is_collection_instance(obj):
+        pts = [p for p in sample_world_vertices(obj, max_pts=max_pts * 2) if p.z <= zmin + band]
+        if len(pts) > max_pts:
+            step = max(1, len(pts) // max_pts)
+            pts = pts[::step]
+        return pts
     bm = eval_world_bmesh(obj)
     if bm is None:
         return []
@@ -355,6 +380,8 @@ def _low_world_verts(obj, zmin, band=0.003, max_pts=2000):
 
 
 def _all_sample_verts(obj, max_pts=1200):
+    if is_collection_instance(obj):
+        return sample_world_vertices(obj, max_pts=max_pts)
     bm = eval_world_bmesh(obj)
     if bm is None:
         return []
@@ -434,7 +461,7 @@ def check_resting(params):
     report_objs, err = _report_targets(params)
     if err:
         return {"error": err}
-    prepared = {o.name: _prepare(o) for o in scene_mesh_objects()}
+    prepared = {o.name: _prepare(o) for o in scene_renderable_objects()}
     prepared = {k: v for k, v in prepared.items() if v is not None}
 
     results = []

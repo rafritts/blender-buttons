@@ -4,6 +4,7 @@ import json
 import queue as _queue
 import socket
 import threading
+import time
 
 from . import (
     files,
@@ -46,9 +47,12 @@ LOCK_EXEMPT_TOOLS = (
         "acknowledge_mutation",
         "inspect_changes",
         "turnaround_sheet",
+        "calibrate_assets",
         "render_to_file",
         "get_blender_status",
         "get_scene_tree",
+        "get_selection",
+        "vram_audit",
         "look_window",
         "ping",
     }
@@ -101,17 +105,51 @@ def handle_client(conn):
                 break
 
         command = json.loads(data.decode().strip())
+        tool_name = command.get("tool")
+
+        # Fast-path off-thread heartbeat: if Blender's main thread is busy inside a
+        # long USD import / Cycles render / script, answer `ping` immediately with
+        # active job metadata instead of stalling behind the main-thread queue.
+        if tool_name == "ping" and state._active_job is not None:
+            job = state._active_job
+            cached = dict(state._last_ping_cache)
+            cached.update({
+                "success": True,
+                "ok_ping": True,
+                "port": state.PORT,
+                "busy": True,
+                "active_job": {
+                    "tool": job.get("tool"),
+                    "label": job.get("label") or "",
+                    "elapsed_s": round(time.time() - job.get("started_at", time.time()), 1),
+                },
+            })
+            conn.sendall((json.dumps(cached, default=str) + "\n").encode())
+            return
+
         result_event = threading.Event()
         result_box = [None]
 
         def on_main_thread():
-            state.detect_external_mutation()
             tool = command.get("tool")
-            if state._world_locked and tool not in LOCK_EXEMPT_TOOLS:
-                result_box[0] = state.lock_error(tool)
-            else:
-                result_box[0] = execute_command(command)
-            result_event.set()
+            state._active_job = {
+                "tool": tool,
+                "label": command.get("label", ""),
+                "started_at": time.time(),
+            }
+            try:
+                state.detect_external_mutation()
+                if state._world_locked and tool not in LOCK_EXEMPT_TOOLS:
+                    result_box[0] = state.lock_error(tool)
+                else:
+                    res = execute_command(command)
+                    if tool == "ping" and isinstance(res, dict) and res.get("ok_ping"):
+                        res["busy"] = False
+                        state._last_ping_cache = dict(res)
+                    result_box[0] = res
+            finally:
+                state._active_job = None
+                result_event.set()
             return None
 
         timeout = command.get("timeout") or 60

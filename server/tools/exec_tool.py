@@ -58,9 +58,12 @@ def exec_tool(
     Execute a Python/`bpy` build phase in Blender.
 
     Runs with `__name__ == "__main__"` and injects `bpy`, `bmesh`, `mathutils`,
-    `math`, `random`, and `bb` helpers (`bb.rest_on`, `bb.snap_to_surface`,
-    `bb.hide_collection`, `bb.ensure_material`, `bb.socket`, `bb.set_cycles_gpu`,
-    `bb.feel`, `bb.validate`, `bb.quality`, `bb.handle`, `bb.handles`, `bb.expect`).
+    `math`, `random`, and `bb` helpers (`bb.bbox`/`bb.eval_bbox` -> 6-tuple
+    `(xmin, ymin, zmin, xmax, ymax, zmax)`, `bb.rest_on`, `bb.snap_to_surface`,
+    `bb.snap_flush`, `bb.selection`, `bb.import_asset`, `bb.place_instance`,
+    `bb.vram_audit`, `bb.dedup_images`, `bb.hide_collection`, `bb.ensure_material`,
+    `bb.socket`, `bb.set_cycles_gpu`, `bb.feel`, `bb.validate`, `bb.quality`,
+    `bb.handle`, `bb.handles`, `bb.expect`).
 
     Returns a ground-truth receipt: created/touched/deleted objects (works on raw
     `bpy`, `bmesh`, and `runpy`), new materials/collections, stdout, scoped

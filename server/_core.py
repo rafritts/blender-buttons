@@ -55,9 +55,14 @@ def set_attached(port):
 def _describe(i: dict) -> str:
     name = i.get("label") or i.get("blend_file") or "(unsaved)"
     ver = i.get("version", "1.x")
+    busy_s = ""
+    if i.get("busy") and isinstance(i.get("active_job"), dict):
+        aj = i["active_job"]
+        lbl = f" '{aj['label']}'" if aj.get("label") else ""
+        busy_s = f"  [BUSY: {aj.get('tool')}{lbl} {aj.get('elapsed_s', '?')}s]"
     return (
         f"  • port {i['port']}: {name}  [addon {ver}, Blender {i.get('blender_version', '?')}, "
-        f"{i.get('mesh_count', '?')} meshes, pid {i.get('pid', '?')}]"
+        f"{i.get('mesh_count', '?')} meshes, pid {i.get('pid', '?')}]{busy_s}"
     )
 
 

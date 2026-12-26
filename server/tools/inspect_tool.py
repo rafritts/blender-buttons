@@ -9,7 +9,7 @@ from server._core import call_blender, fmt_status, mcp
 from ._common import tag, unknown
 
 _OPS = [
-    "turnaround", "render", "rig", "check_framing", "check_focus", "check_exposure",
+    "turnaround", "calibrate", "render", "rig", "check_framing", "check_focus", "check_exposure",
     "check_visible", "render_settings", "shading", "angle", "orbit",
     "active_camera", "camera_lens", "camera_dof",
 ]
@@ -93,7 +93,7 @@ def _fmt_settings(res: dict) -> str:
 @mcp.tool(name="inspect")
 def inspect_tool(
     op: Literal[
-        "turnaround", "render", "rig", "check_framing", "check_focus", "check_exposure",
+        "turnaround", "calibrate", "render", "rig", "check_framing", "check_focus", "check_exposure",
         "check_visible", "render_settings", "shading", "angle", "orbit",
         "active_camera", "camera_lens", "camera_dof",
     ] = "turnaround",
@@ -110,7 +110,8 @@ def inspect_tool(
     lens: tag(float, "[turnaround/camera_lens] focal length in mm.") = None,
     fill: tag(float, "[turnaround/rig] target frame fill fraction (default 0.74).") = 0.74,
     transparent: tag(bool, "[render] transparent film alpha.") = None,
-    return_image: tag(bool, "[turnaround/render] return MCP Image content inline alongside summary text.") = True,
+    texture_limit: tag(str, "[turnaround/calibrate/render] optional Cycles texture_limit_render (e.g. '2048').") = "",
+    return_image: tag(bool, "[turnaround/calibrate/render] return MCP Image content inline alongside summary text.") = True,
     # rig / orbit / camera
     rig: tag(str, "[rig] camera or light object to position+aim.") = "",
     subject: tag(str, "[rig] object(s) or collection to frame/aim at.") = "",
@@ -134,6 +135,8 @@ def inspect_tool(
       turnaround — 2×2 contact sheet in `clay` (silhouette), `wireframe` (TRUE quad
                    edge flow via Geometry Nodes; `wireframe_basis=cage` shows control
                    loops pre-Subsurf, `evaluated` shows final), or `shaded`.
+      calibrate  — isolated orientation & scale contact sheet (+X red, +Y green axis
+                   bars) for up to 12 objects, Collection Instances, or `Proto_*` collections.
       render     — single hero render from active or named camera.
       rig        — position+aim a camera or light around `subject`; `fit=True` uses exact FOV math.
       check_framing / check_focus / check_exposure / check_visible / render_settings
@@ -158,6 +161,8 @@ def inspect_tool(
             p["engine"] = engine
         if lens is not None:
             p["lens"] = lens
+        if texture_limit:
+            p["texture_limit"] = texture_limit
         res = call_blender("turnaround_sheet", p, timeout=180.0)
         if not res.get("success"):
             return res.get("error", "turnaround failed")
@@ -167,6 +172,33 @@ def inspect_tool(
             f"✓ turnaround {res['style']}{wb} [{res['preset']}] "
             f"{res['resolution'][0]}×{res['resolution'][1]} ({res['engine']}, {res['samples']}spp) "
             f"→ {res['filepath']} ({res['bytes']:,} bytes){skip}"
+        )
+        if return_image and os.path.isfile(res["filepath"]):
+            return [summary, Image(path=res["filepath"])]
+        return summary
+    if o == "calibrate":
+        p = {"tile_size": tile_size}
+        if targets:
+            p["targets"] = targets
+        if filepath:
+            p["filepath"] = filepath
+        if samples is not None:
+            p["samples"] = samples
+        if engine:
+            p["engine"] = engine
+        if texture_limit:
+            p["texture_limit"] = texture_limit
+        res = call_blender("calibrate_assets", p, timeout=240.0)
+        if not res.get("success"):
+            return res.get("error", "calibrate failed")
+        dims_lines = [
+            f"  • {a['name']} [{a['type']}]: {a['dims']}"
+            for a in (res.get("assets") or [])
+        ]
+        summary = (
+            f"✓ calibrate {res['count']} asset(s) "
+            f"{res['resolution'][0]}×{res['resolution'][1]} → {res['filepath']} ({res['bytes']:,} bytes)\n"
+            + "\n".join(dims_lines)
         )
         if return_image and os.path.isfile(res["filepath"]):
             return [summary, Image(path=res["filepath"])]
@@ -187,6 +219,8 @@ def inspect_tool(
             p["engine"] = engine
         if transparent is not None:
             p["transparent"] = transparent
+        if texture_limit:
+            p["texture_limit"] = texture_limit
         res = call_blender("render_to_file", p, timeout=180.0)
         if not res.get("success"):
             return res.get("error", "render failed")

@@ -1,16 +1,20 @@
 """Scene tree (with visibility flags & GN instance counts), status, ping, new, delete, visibility."""
 
+import collections
 import math
 import os
 from collections import Counter
 
 import bpy
+import mathutils
 
 from . import inspect_render, state
 from .common import (
     eval_world_bbox,
     evaluated_instance_counts,
     find_layer_collection,
+    is_collection_instance,
+    iter_world_meshes,
     linked_status,
     modifier_stack,
     set_collection_excluded,
@@ -77,7 +81,8 @@ def get_scene_tree(params=None):
         sel = " ◆" if obj.select_get() else ""
         lib = linked_status(obj)
         lib_tag = f" [{lib}]" if lib else ""
-        return f"{pad}├── {obj.name} [{obj.type}]{obj_flags(obj)}{obj_mods(obj)}{lib_tag}{active}{sel}"
+        inst_tag = f" [INST→{obj.instance_collection.name}]" if is_collection_instance(obj) else ""
+        return f"{pad}├── {obj.name} [{obj.type}]{inst_tag}{obj_flags(obj)}{obj_mods(obj)}{lib_tag}{active}{sel}"
 
     shown = [0]
     hidden = [0]
@@ -198,6 +203,8 @@ def get_blender_status(params=None):
             if mods:
                 status["modifiers"] = mods
         else:
+            if is_collection_instance(obj):
+                status["instance_collection"] = obj.instance_collection.name
             bb = world_bbox(obj)
         xmin, ymin, zmin, xmax, ymax, zmax = bb
         status["dimensions"] = [round(xmax - xmin, 4), round(ymax - ymin, 4), round(zmax - zmin, 4)]
@@ -531,6 +538,25 @@ def inspect_object(params=None):
             info = inspect_material_data(mat)
             info["slot"] = idx
             mats_out.append(info)
+    inst_mesh_count = 0
+    inst_unique_tris = 0
+    if is_collection_instance(obj):
+        seen_me = set()
+        seen_mats = set()
+        for mo, _m in iter_world_meshes(obj):
+            inst_mesh_count += 1
+            if mo.data not in seen_me:
+                seen_me.add(mo.data)
+                inst_unique_tris += sum(max(0, len(p.vertices) - 2) for p in mo.data.polygons)
+            if len(mats_out) < 12 and hasattr(mo.data, "materials"):
+                for mat in mo.data.materials:
+                    if mat is not None and mat.name not in seen_mats:
+                        seen_mats.add(mat.name)
+                        info = inspect_material_data(mat)
+                        info["slot"] = len(mats_out)
+                        mats_out.append(info)
+                        if len(mats_out) >= 12:
+                            break
 
     vgroups_out = []
     uvs_out = []
@@ -576,7 +602,7 @@ def inspect_object(params=None):
                     "active": (idx == obj.active_shape_key_index),
                 })
 
-    return {
+    res = {
         "success": True,
         "name": obj.name,
         "type": obj.type,
@@ -605,11 +631,324 @@ def inspect_object(params=None):
         "uv_layers": uvs_out,
         "shape_keys": shape_keys_out,
     }
+    if is_collection_instance(obj):
+        res["instance_collection"] = obj.instance_collection.name
+        res["instanced_mesh_count"] = inst_mesh_count
+        res["instanced_unique_tris"] = inst_unique_tris
+    return res
+
+
+# ── Live Selection Inspection, 9-Point Wall Snap & Texture/VRAM Ops ──────────
+
+_CARDINAL_DIRS = {
+    "+X": mathutils.Vector((1.0, 0.0, 0.0)),
+    "-X": mathutils.Vector((-1.0, 0.0, 0.0)),
+    "+Y": mathutils.Vector((0.0, 1.0, 0.0)),
+    "-Y": mathutils.Vector((0.0, -1.0, 0.0)),
+    "+Z": mathutils.Vector((0.0, 0.0, 1.0)),
+    "-Z": mathutils.Vector((0.0, 0.0, -1.0)),
+}
+
+
+def _face_ray_origins(bb, direction_vec, grid=1, inset=0.08, push=0.002):
+    """Build grid×grid ray origins starting `push` m outside the trailing bbox face."""
+    x0, y0, z0, x1, y1, z1 = bb
+    cx, cy, cz = 0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1)
+
+    def _samples(lo, hi, mid):
+        if grid <= 1 or (hi - lo) <= 1e-4:
+            return [mid]
+        span = (hi - lo) * (0.5 - inset)
+        if grid == 2:
+            return [mid - span, mid + span]
+        return [mid - span + (2.0 * span * i / (grid - 1)) for i in range(grid)]
+
+    pts = []
+    if abs(direction_vec.x) > 0.5:
+        ox = x1 + push if direction_vec.x > 0 else x0 - push
+        for sy in _samples(y0, y1, cy):
+            for sz in _samples(z0, z1, cz):
+                pts.append(mathutils.Vector((ox, sy, sz)))
+    elif abs(direction_vec.y) > 0.5:
+        oy = y1 + push if direction_vec.y > 0 else y0 - push
+        for sx in _samples(x0, x1, cx):
+            for sz in _samples(z0, z1, cz):
+                pts.append(mathutils.Vector((sx, oy, sz)))
+    else:
+        oz = z1 + push if direction_vec.z > 0 else z0 - push
+        for sx in _samples(x0, x1, cx):
+            for sy in _samples(y0, y1, cy):
+                pts.append(mathutils.Vector((sx, sy, oz)))
+    return pts
+
+
+def _cast_min_hit(deps, origins, direction_vec, max_dist=5.0):
+    scene = bpy.context.scene
+    best = None
+    for pt in origins:
+        hit, loc, norm, _idx, hobj, _mat = scene.ray_cast(deps, pt, direction_vec, distance=max_dist)
+        if hit:
+            d = (loc - pt).length
+            if best is None or d < best[0]:
+                best = (d, loc, norm, hobj)
+    return best
+
+
+def get_selection(params=None):
+    """Read live viewport selection with exact instance-aware dims and 6-way cardinal surface gaps."""
+    bpy.context.view_layer.update()
+    deps = bpy.context.evaluated_depsgraph_get()
+    active = bpy.context.active_object
+    sel = list(bpy.context.selected_objects)
+    if not sel and active is not None:
+        sel = [active]
+    max_dist = float((params or {}).get("max_dist", 5.0))
+
+    items = []
+    for obj in sel[:20]:
+        bb = world_bbox(obj)
+        dims = [round(bb[i + 3] - bb[i], 4) for i in range(3)]
+        nearby = {}
+        push = 0.002
+        for dname, dvec in _CARDINAL_DIRS.items():
+            orig = _face_ray_origins(bb, dvec, grid=1, push=push)
+            hit = _cast_min_hit(deps, orig, dvec, max_dist=max_dist)
+            if hit is not None:
+                dist, loc, _norm, hobj = hit
+                gap = dist + push
+                nearby[dname] = {
+                    "hit": hobj.name if hobj else None,
+                    "gap_mm": round(gap * 1000.0, 1),
+                    "hit_point": [round(float(v), 4) for v in loc],
+                }
+        entry = {
+            "name": obj.name,
+            "type": obj.type,
+            "active": (obj == active),
+            "collections": [c.name for c in obj.users_collection],
+            "location": [round(float(v), 4) for v in obj.location],
+            "rotation_deg": [round(math.degrees(float(v)), 2) for v in obj.rotation_euler],
+            "scale": [round(float(v), 4) for v in obj.scale],
+            "dims": dims,
+            "world_bounds": {
+                "x": [round(bb[0], 4), round(bb[3], 4)],
+                "y": [round(bb[1], 4), round(bb[4], 4)],
+                "z": [round(bb[2], 4), round(bb[5], 4)],
+            },
+            "nearby_surfaces": nearby,
+        }
+        if is_collection_instance(obj):
+            entry["instance_collection"] = obj.instance_collection.name
+        items.append(entry)
+
+    return {
+        "success": True,
+        "active": active.name if active else None,
+        "count": len(sel),
+        "selected": items,
+    }
+
+
+def snap_flush(params=None):
+    """Multi-point raycast flush snap (works on MESH and Collection Instances; avoids proud trim clipping)."""
+    params = params or {}
+    targets = params.get("targets")
+    if targets:
+        names = split_target_names(targets)
+        objs = []
+        for n in names:
+            o = bpy.data.objects.get(n)
+            if o is None:
+                return {"error": f"Object '{n}' not found"}
+            objs.append(o)
+    else:
+        objs = list(bpy.context.selected_objects)
+        if not objs and bpy.context.active_object is not None:
+            objs = [bpy.context.active_object]
+    if not objs:
+        return {"error": "No targets specified and nothing selected in viewport"}
+
+    direction = (params.get("direction") or "auto").upper().strip()
+    if direction != "AUTO" and direction not in _CARDINAL_DIRS:
+        return {"error": f"direction must be one of AUTO, {', '.join(_CARDINAL_DIRS)}"}
+    offset = float(params.get("offset", 0.002 if direction != "-Z" else 0.0))
+    grid = max(1, min(5, int(params.get("grid", 3))))
+    max_dist = float(params.get("max_dist", 5.0))
+    push = 0.002
+
+    bpy.context.view_layer.update()
+    deps = bpy.context.evaluated_depsgraph_get()
+    snapped = []
+    errors = []
+
+    for obj in objs:
+        bb = world_bbox(obj)
+        chosen_dir = direction
+        chosen_hit = None
+        if direction == "AUTO":
+            best_auto = None
+            for dname in ("+X", "-X", "+Y", "-Y"):
+                dvec = _CARDINAL_DIRS[dname]
+                orig = _face_ray_origins(bb, dvec, grid=grid, push=push)
+                hit = _cast_min_hit(deps, orig, dvec, max_dist=min(max_dist, 1.5))
+                if hit is not None and (best_auto is None or hit[0] < best_auto[0]):
+                    best_auto = (hit[0], dname, hit)
+            if best_auto is None:
+                errors.append(f"'{obj.name}': no wall surface found within 1.5m on ±X/±Y")
+                continue
+            chosen_dir = best_auto[1]
+            chosen_hit = best_auto[2]
+        else:
+            dvec = _CARDINAL_DIRS[chosen_dir]
+            orig = _face_ray_origins(bb, dvec, grid=grid, push=push)
+            chosen_hit = _cast_min_hit(deps, orig, dvec, max_dist=max_dist)
+            if chosen_hit is None:
+                errors.append(f"'{obj.name}': no surface hit along {chosen_dir} within {max_dist}m")
+                continue
+
+        dvec = _CARDINAL_DIRS[chosen_dir]
+        dist, hit_loc, _norm, hobj = chosen_hit
+        before_loc = [round(float(v), 4) for v in obj.location]
+        shift_amt = max(0.0, (dist + push) - offset)
+        obj.location = obj.location + dvec * shift_amt
+        bpy.context.view_layer.update()
+        deps = bpy.context.evaluated_depsgraph_get()
+
+        bb2 = world_bbox(obj)
+        verify_orig = _face_ray_origins(bb2, dvec, grid=grid, push=0.0005)
+        vhit = _cast_min_hit(deps, verify_orig, dvec, max_dist=max_dist)
+        vgap_mm = round((vhit[0] + 0.0005) * 1000.0, 2) if vhit is not None else None
+        snapped.append({
+            "object": obj.name,
+            "direction": chosen_dir,
+            "before": before_loc,
+            "after": [round(float(v), 4) for v in obj.location],
+            "shift_mm": round(shift_amt * 1000.0, 1),
+            "hit_object": hobj.name if hobj else None,
+            "hit_point": [round(float(v), 4) for v in hit_loc],
+            "verified_gap_mm": vgap_mm,
+        })
+
+    if not snapped:
+        return {"error": "; ".join(errors) or "nothing snapped"}
+    return {"success": True, "snapped": snapped, "errors": errors}
+
+
+def _image_dup_groups():
+    groups = collections.defaultdict(list)
+    total_rgba_bytes = 0
+    sizes = []
+    for img in bpy.data.images:
+        w, h = int(img.size[0]), int(img.size[1])
+        rgba_b = w * h * 4
+        total_rgba_bytes += rgba_b
+        if rgba_b > 0:
+            sizes.append((rgba_b, w, h, img.name))
+        if img.source != 'FILE' or not img.filepath:
+            continue
+        fp = bpy.path.abspath(img.filepath)
+        if os.path.isfile(fp):
+            try:
+                sz = os.path.getsize(fp)
+            except OSError:
+                continue
+            groups[(os.path.basename(fp), sz)].append(img)
+    sizes.sort(reverse=True)
+    return groups, total_rgba_bytes, sizes
+
+
+def vram_audit(params=None):
+    """Estimate image VRAM usage, duplicate file-backed textures, unique tris, and Cycles texture limit."""
+    groups, total_rgba_bytes, sizes = _image_dup_groups()
+    dup_count = 0
+    dup_disk_bytes = 0
+    for (_bn, sz), imgs in groups.items():
+        if len(imgs) > 1:
+            n_dup = len(imgs) - 1
+            dup_count += n_dup
+            dup_disk_bytes += sz * n_dup
+
+    seen_me = set()
+    unique_tris = 0
+    for o in bpy.data.objects:
+        if o.type == 'MESH' and o.data is not None and o.data not in seen_me:
+            seen_me.add(o.data)
+            unique_tris += sum(max(0, len(p.vertices) - 2) for p in o.data.polygons)
+
+    sc = bpy.context.scene
+    tex_limit = getattr(sc.cycles, "texture_limit_render", None) if hasattr(sc, "cycles") else None
+    est_gb = round(total_rgba_bytes / 1e9, 2)
+    warnings = []
+    if dup_count > 0:
+        warnings.append(f"{dup_count} duplicate image datablock(s) ({dup_disk_bytes / 1e6:.1f} MB on disk) — run `scene op=dedup_images`")
+    if est_gb > 12.0 and str(tex_limit) in ("OFF", "None", ""):
+        warnings.append(f"raw RGBA textures ~{est_gb} GB with texture_limit_render={tex_limit} — pass texture_limit=2048 to avoid GPU OOM")
+
+    return {
+        "success": True,
+        "image_count": len(bpy.data.images),
+        "duplicate_images": dup_count,
+        "duplicate_disk_mb": round(dup_disk_bytes / 1e6, 1),
+        "est_raw_vram_gb": est_gb,
+        "top_largest": [
+            {"name": nm, "res": f"{w}x{h}", "rgba_mb": round(b / 1e6, 1)}
+            for b, w, h, nm in sizes[:8]
+        ],
+        "unique_tris": unique_tris,
+        "use_simplify": bool(sc.render.use_simplify),
+        "texture_limit_render": str(tex_limit) if tex_limit is not None else None,
+        "warning": "; ".join(warnings) if warnings else None,
+    }
+
+
+def dedup_images(params=None):
+    """Deduplicate identical file-backed bpy.data.images and remap all material/node-group references."""
+    before = len(bpy.data.images)
+    groups, _rgba_before, _sizes = _image_dup_groups()
+    remap = {}
+    saved_disk_bytes = 0
+    for (_bn, sz), imgs in groups.items():
+        if len(imgs) > 1:
+            canon = imgs[0]
+            for dup in imgs[1:]:
+                remap[dup] = canon
+                saved_disk_bytes += sz
+
+    remapped_nodes = 0
+    for db in list(bpy.data.materials) + list(bpy.data.node_groups):
+        nt = db.node_tree if isinstance(db, bpy.types.Material) else db
+        if nt is None or not hasattr(nt, "nodes"):
+            continue
+        for n in nt.nodes:
+            if n.type == 'TEX_IMAGE' and n.image in remap:
+                n.image = remap[n.image]
+                remapped_nodes += 1
+
+    removed = 0
+    for dup in remap:
+        if dup.users == 0:
+            bpy.data.images.remove(dup)
+            removed += 1
+
+    _g2, rgba_after, _s2 = _image_dup_groups()
+    return {
+        "success": True,
+        "before": before,
+        "after": len(bpy.data.images),
+        "removed": removed,
+        "remapped_nodes": remapped_nodes,
+        "saved_disk_mb": round(saved_disk_bytes / 1e6, 1),
+        "est_raw_vram_gb": round(rgba_after / 1e9, 2),
+    }
 
 
 TOOLS = {
     "get_scene_tree": get_scene_tree,
     "get_blender_status": get_blender_status,
+    "get_selection": get_selection,
+    "snap_flush": snap_flush,
+    "vram_audit": vram_audit,
+    "dedup_images": dedup_images,
     "inspect_object": inspect_object,
     "ping": ping,
     "new_scene": new_scene,

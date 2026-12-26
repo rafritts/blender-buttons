@@ -8,8 +8,77 @@ import mathutils
 from mathutils.bvhtree import BVHTree
 
 
+def is_collection_instance(obj):
+    """True if obj is an Empty instancing a Collection (e.g. USD scene instance or asset kit)."""
+    return (
+        obj is not None
+        and obj.type == 'EMPTY'
+        and obj.instance_type == 'COLLECTION'
+        and obj.instance_collection is not None
+    )
+
+
+def is_hidden_proto_collection(col):
+    """True for USD / Blender Buttons hidden internal prototype sub-collections."""
+    return (
+        col is not None
+        and (col.name == "prototypes" or col.name.startswith(("prototypes.", "usd_proto_", "_BB_Prototypes")))
+    )
+
+
+def _iter_world_meshes_tree(obj, parent_mat, depth=0):
+    if depth > 12 or obj is None:
+        return
+    mat = parent_mat @ obj.matrix_local
+    if obj.type == 'MESH' and obj.data is not None and len(obj.data.vertices) > 0:
+        yield (obj, mat)
+    elif is_collection_instance(obj):
+        icol = obj.instance_collection
+        offset_mat = mat @ mathutils.Matrix.Translation(-icol.instance_offset)
+        for child in icol.objects:
+            if child.parent is None:
+                yield from _iter_world_meshes_tree(child, offset_mat, depth + 1)
+        for sub in icol.children:
+            if not is_hidden_proto_collection(sub):
+                for child in sub.objects:
+                    if child.parent is None:
+                        yield from _iter_world_meshes_tree(child, offset_mat, depth + 1)
+    for ch in obj.children:
+        yield from _iter_world_meshes_tree(ch, mat, depth + 1)
+
+
+def iter_world_meshes(obj, parent_mat=None, depth=0):
+    """Yield (mesh_obj, world_matrix) recursively across MESH, parented hierarchies, and Collection Instances."""
+    if obj is None or depth > 12:
+        return
+    if parent_mat is None:
+        base = obj.parent.matrix_world.copy() if obj.parent is not None else mathutils.Matrix.Identity(4)
+    else:
+        base = parent_mat
+    yield from _iter_world_meshes_tree(obj, base, depth)
+
+
+def _instance_world_bbox_fast(obj):
+    xs, ys, zs = [], [], []
+    for mesh_obj, mat in iter_world_meshes(obj):
+        for c in mesh_obj.bound_box:
+            w = mat @ mathutils.Vector(c)
+            xs.append(w.x)
+            ys.append(w.y)
+            zs.append(w.z)
+    if not xs:
+        t = obj.matrix_world.translation
+        return float(t.x), float(t.y), float(t.z), float(t.x), float(t.y), float(t.z)
+    return min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)
+
+
 def world_bbox(obj):
-    """World-space bounding box: (xmin, ymin, zmin, xmax, ymax, zmax)."""
+    """World-space bounding box: (xmin, ymin, zmin, xmax, ymax, zmax).
+
+    Supports MESH objects, Collection Instance Empties, and Empties with mesh children.
+    """
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        return _instance_world_bbox_fast(obj)
     bb = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
     xs = [v.x for v in bb]
     ys = [v.y for v in bb]
@@ -23,16 +92,38 @@ def world_center(obj):
 
 
 def world_bbox_corners(obj):
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        xmin, ymin, zmin, xmax, ymax, zmax = _instance_world_bbox_fast(obj)
+        return [
+            mathutils.Vector((x, y, z))
+            for x in (xmin, xmax)
+            for y in (ymin, ymax)
+            for z in (zmin, zmax)
+        ]
     return [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
 
 
 def eval_world_bbox(obj):
-    """World-space bbox of obj's EVALUATED geometry (modifiers + pose applied)."""
+    """World-space bbox of obj's EVALUATED geometry (modifiers + pose + Collection Instances)."""
     try:
         obj.update_tag()
         bpy.context.view_layer.update()
     except Exception:
         pass
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        xs, ys, zs = [], [], []
+        for mesh_obj, mat in iter_world_meshes(obj):
+            verts = mesh_obj.data.vertices
+            n = len(verts)
+            step = max(1, n // 4000)
+            for i in range(0, n, step):
+                w = mat @ verts[i].co
+                xs.append(w.x)
+                ys.append(w.y)
+                zs.append(w.z)
+        if not xs:
+            return world_bbox(obj)
+        return min(xs), min(ys), min(zs), max(xs), max(ys), max(zs)
     depsgraph = bpy.context.evaluated_depsgraph_get()
     obj_eval = obj.evaluated_get(depsgraph)
     try:
@@ -69,13 +160,83 @@ def eval_world_bbox_corners(obj):
     ]
 
 
-def eval_world_bmesh(obj):
-    """Return a NEW world-space bmesh of obj's EVALUATED mesh. Caller owns .free()."""
+def sample_world_vertices(obj, max_pts=1200):
+    """Sample world-space vertices uniformly across a MESH or Collection Instance."""
+    pts = []
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        meshes = list(iter_world_meshes(obj))
+        total_v = sum(len(mo.data.vertices) for mo, _m in meshes)
+        if total_v == 0:
+            return []
+        stride = max(1, total_v // max(1, max_pts))
+        acc = 0
+        for mo, mat in meshes:
+            vs = mo.data.vertices
+            for i in range(0, len(vs)):
+                if acc % stride == 0:
+                    pts.append(mat @ vs[i].co)
+                acc += 1
+        return pts[:max_pts]
+    bm = eval_world_bmesh(obj)
+    if bm is None:
+        return []
+    verts = [v.co.copy() for v in bm.verts]
+    bm.free()
+    if len(verts) > max_pts:
+        step = max(1, len(verts) // max_pts)
+        verts = verts[::step]
+    return verts
+
+
+def eval_world_bmesh(obj, max_faces=None):
+    """Return a NEW world-space bmesh of obj's EVALUATED mesh(es). Caller owns .free()."""
     try:
         obj.update_tag()
         bpy.context.view_layer.update()
     except Exception:
         pass
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        meshes = list(iter_world_meshes(obj))
+        if not meshes:
+            return None
+        bm = bmesh.new()
+        total_f = sum(len(mo.data.polygons) for mo, _m in meshes)
+        face_stride = 1 if (not max_faces or total_f <= max_faces) else max(1, total_f // max_faces)
+        for mo, mat in meshes:
+            me = mo.data
+            if face_stride == 1:
+                sub = bmesh.new()
+                sub.from_mesh(me)
+                sub.transform(mat)
+                vmap = [bm.verts.new(v.co) for v in sub.verts]
+                for f in sub.faces:
+                    try:
+                        bm.faces.new([vmap[v.index] for v in f.verts])
+                    except ValueError:
+                        pass
+                sub.free()
+            else:
+                vs = me.vertices
+                polys = me.polygons
+                vmap = {}
+                for pi in range(0, len(polys), face_stride):
+                    p = polys[pi]
+                    fverts = []
+                    for vi in p.vertices:
+                        bv = vmap.get(vi)
+                        if bv is None:
+                            bv = bm.verts.new(mat @ vs[vi].co)
+                            vmap[vi] = bv
+                        fverts.append(bv)
+                    if len(fverts) >= 3:
+                        try:
+                            bm.faces.new(fverts)
+                        except ValueError:
+                            pass
+        bm.verts.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+        return bm
     depsgraph = bpy.context.evaluated_depsgraph_get()
     obj_eval = obj.evaluated_get(depsgraph)
     try:
@@ -94,8 +255,41 @@ def eval_world_bmesh(obj):
     return bm
 
 
-def object_bvh(obj):
-    """World-space BVHTree for obj's evaluated mesh, or None."""
+def object_bvh(obj, max_faces=120_000):
+    """World-space BVHTree for obj's evaluated mesh (or strided Collection Instance), or None."""
+    if obj is not None and obj.type != 'MESH' and (is_collection_instance(obj) or obj.children):
+        meshes = list(iter_world_meshes(obj))
+        if not meshes:
+            return None
+        total_f = sum(len(mo.data.polygons) for mo, _m in meshes)
+        stride = 1 if total_f <= max_faces else max(1, total_f // max_faces)
+        verts = []
+        polys = []
+        for mo, mat in meshes:
+            me = mo.data
+            if stride == 1:
+                base_idx = len(verts)
+                verts.extend((mat @ v.co) for v in me.vertices)
+                polys.extend(tuple(base_idx + vi for vi in p.vertices) for p in me.polygons if len(p.vertices) >= 3)
+            else:
+                vs = me.vertices
+                vremap = {}
+                for pi in range(0, len(me.polygons), stride):
+                    p = me.polygons[pi]
+                    if len(p.vertices) < 3:
+                        continue
+                    fidxs = []
+                    for vi in p.vertices:
+                        ni = vremap.get(vi)
+                        if ni is None:
+                            ni = len(verts)
+                            verts.append(mat @ vs[vi].co)
+                            vremap[vi] = ni
+                        fidxs.append(ni)
+                    polys.append(tuple(fidxs))
+        if not verts or not polys:
+            return None
+        return BVHTree.FromPolygons(verts, polys, all_triangles=False)
     bm = eval_world_bmesh(obj)
     if bm is None:
         return None
@@ -202,7 +396,7 @@ def split_target_names(targets):
     return out
 
 
-def resolve_targets(targets, include_non_mesh=False):
+def resolve_targets(targets, include_non_mesh=False, include_instances=False):
     if targets is None or targets == "":
         obj = bpy.context.active_object
         if obj is None:
@@ -225,7 +419,8 @@ def resolve_targets(targets, include_non_mesh=False):
             seen.add(obj.name)
         if coll is not None:
             for o in coll.all_objects:
-                if (include_non_mesh or o.type == 'MESH') and o.name not in seen:
+                keep = include_non_mesh or o.type == 'MESH' or (include_instances and is_collection_instance(o))
+                if keep and o.name not in seen:
                     objs.append(o)
                     seen.add(o.name)
     return objs, None
@@ -233,6 +428,23 @@ def resolve_targets(targets, include_non_mesh=False):
 
 def scene_mesh_objects(include_hidden=False):
     objs = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+    if include_hidden:
+        return objs
+
+    def _hidden(o):
+        if o.hide_viewport or o.hide_render:
+            return True
+        try:
+            return o.hide_get()
+        except RuntimeError:
+            return True
+
+    return [o for o in objs if not _hidden(o)]
+
+
+def scene_renderable_objects(include_hidden=False):
+    """Visible MESH objects plus visible Collection Instance Empties."""
+    objs = [o for o in bpy.context.scene.objects if o.type == 'MESH' or is_collection_instance(o)]
     if include_hidden:
         return objs
 

@@ -31,6 +31,7 @@ from .common import (
     eval_world_bbox,
     eval_world_center,
     object_bvh,
+    sample_world_vertices,
     set_collection_excluded,
     world_bbox,
     world_center,
@@ -52,28 +53,39 @@ class BBHelpers:
     """Ergonomic helpers injected as `bb` into every `exec` call."""
 
     def bbox(self, obj_or_name):
+        """World-space bbox as 6-tuple (xmin, ymin, zmin, xmax, ymax, zmax). Instance-aware."""
         return world_bbox(_as_obj(obj_or_name))
 
     def eval_bbox(self, obj_or_name):
+        """Evaluated world-space bbox as 6-tuple (xmin, ymin, zmin, xmax, ymax, zmax). Instance-aware."""
         return eval_world_bbox(_as_obj(obj_or_name))
 
     def center(self, obj_or_name, evaluated=True):
         o = _as_obj(obj_or_name)
         return eval_world_center(o) if evaluated else world_center(o)
 
-    def rest_on(self, obj_or_name, target=None, z=0.0, offset=0.0):
-        """Seat obj cleanly onto target's BVH surface (handles tilted objects over curved
-        supports like a spoon on a saucer rim!) or onto world plane z."""
+    def rest_on(self, obj_or_name, target=None, z=None, offset=0.0):
+        """Seat obj (MESH or Collection Instance) cleanly onto target's BVH surface, onto the
+        actual surface below via scene raycast (when target=None and z=None), or onto world plane z."""
         obj = _as_obj(obj_or_name)
         bpy.context.view_layer.update()
         bb = eval_world_bbox(obj)
         zmin = bb[2]
 
         if target is None:
-            dz = (float(z) + float(offset)) - zmin
+            if z is None:
+                from .scene_ops import _cast_min_hit, _face_ray_origins
+                deps = bpy.context.evaluated_depsgraph_get()
+                down = mathutils.Vector((0.0, 0.0, -1.0))
+                orig = _face_ray_origins(bb, down, grid=3, push=0.002)
+                hit = _cast_min_hit(deps, orig, down, max_dist=10.0)
+                support_z = float(hit[1].z) if hit is not None else 0.0
+            else:
+                support_z = float(z)
+            dz = (support_z + float(offset)) - zmin
             obj.location.z += dz
             bpy.context.view_layer.update()
-            return {"object": obj.name, "support_z": round(float(z), 5), "shifted_z": round(dz, 5)}
+            return {"object": obj.name, "support_z": round(support_z, 5), "shifted_z": round(dz, 5)}
 
         tgt = _as_obj(target)
         bvh = object_bvh(tgt)
@@ -84,22 +96,7 @@ class BBHelpers:
             bpy.context.view_layer.update()
             return {"object": obj.name, "support_z": round(support_z, 5), "shifted_z": round(dz, 5)}
 
-        # Evaluate object vertices (uniformly capped at 800) so tilted shapes seat at
-        # their TRUE first-contact point: max(hit_z - p.z) over all downward ray hits.
-        dg = bpy.context.evaluated_depsgraph_get()
-        oe = obj.evaluated_get(dg)
-        me = oe.to_mesh()
-        world_pts = []
-        if me is not None and len(me.vertices):
-            mw = oe.matrix_world
-            world_pts = [mw @ v.co for v in me.vertices]
-            oe.to_mesh_clear()
-        elif me is not None:
-            oe.to_mesh_clear()
-
-        if len(world_pts) > 800:
-            step = max(1, len(world_pts) // 800)
-            world_pts = world_pts[::step]
+        world_pts = sample_world_vertices(obj, max_pts=800)
 
         tbb = eval_world_bbox(tgt)
         down = mathutils.Vector((0.0, 0.0, -1.0))
@@ -203,8 +200,8 @@ class BBHelpers:
         )
 
     def set_cycles_gpu(self, samples=64, denoise=True, view_transform='AgX',
-                       look='AgX - Medium High Contrast', exposure=0.0):
-        """Configure Cycles with the best available GPU backend, OIDN denoising, and AgX."""
+                       look='AgX - Medium High Contrast', exposure=0.0, texture_limit=None):
+        """Configure Cycles with the best available GPU backend, OIDN denoising, AgX, and optional texture limit."""
         scene = bpy.context.scene
         scene.render.engine = 'CYCLES'
         scene.cycles.samples = int(samples)
@@ -214,6 +211,9 @@ class BBHelpers:
                 scene.cycles.denoiser = 'OPENIMAGEDENOISE'
             except TypeError:
                 pass
+        if texture_limit is not None and hasattr(scene.cycles, 'texture_limit_render'):
+            scene.render.use_simplify = True
+            scene.cycles.texture_limit_render = str(texture_limit)
 
         chosen = 'CPU'
         gpu_names = []
@@ -318,6 +318,61 @@ class BBHelpers:
         if mat is None:
             raise ValueError(f"Material {mat_or_name!r} not found")
         return scene_ops.inspect_material_data(mat)
+
+    def import_asset(self, path, name="", collection="", normalize=True, place=True,
+                     loc=(0.0, 0.0, 0.0), rot_deg=(0.0, 0.0, 0.0), scale=1.0, reuse=True):
+        """Import USD/GLB/FBX/OBJ/STL into an isolated `_BB_Prototypes/Proto_<name>` collection."""
+        from . import files
+        return files.import_asset({
+            "path": path,
+            "name": name,
+            "collection": collection,
+            "normalize": normalize,
+            "place": place,
+            "loc": loc,
+            "rot_deg": rot_deg,
+            "scale": scale,
+            "reuse": reuse,
+        })
+
+    def place_instance(self, proto, name="", collection="", loc=(0.0, 0.0, 0.0),
+                       rot_deg=(0.0, 0.0, 0.0), scale=1.0):
+        """Place a new Collection Instance Empty of an existing `Proto_<name>` collection."""
+        from . import files
+        return files.place_instance({
+            "proto": proto,
+            "name": name,
+            "collection": collection,
+            "loc": loc,
+            "rot_deg": rot_deg,
+            "scale": scale,
+        })
+
+    def selection(self, max_dist=5.0):
+        """Read live viewport selection with exact instance-aware dims and 6-way surface gaps."""
+        from . import scene_ops
+        return scene_ops.get_selection({"max_dist": max_dist})
+
+    def snap_flush(self, targets=None, direction="auto", offset=0.002, grid=3):
+        """Multi-point raycast flush snap against nearest wall/surface (avoids proud trim clipping)."""
+        from . import scene_ops
+        t = targets.name if hasattr(targets, "name") else targets
+        return scene_ops.snap_flush({
+            "targets": t,
+            "direction": direction,
+            "offset": offset,
+            "grid": grid,
+        })
+
+    def dedup_images(self):
+        """Deduplicate identical file-backed images and remap material/node-group nodes."""
+        from . import scene_ops
+        return scene_ops.dedup_images({})
+
+    def vram_audit(self):
+        """Estimate raw RGBA image VRAM usage, duplicate textures, and unique triangle count."""
+        from . import scene_ops
+        return scene_ops.vram_audit({})
 
 
 def _undo_once():

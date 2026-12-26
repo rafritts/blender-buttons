@@ -14,6 +14,7 @@ import os
 import tempfile
 import uuid
 
+import bmesh
 import bpy
 import mathutils
 import numpy as np
@@ -22,9 +23,14 @@ from .common import (
     eval_world_bbox,
     eval_world_bbox_corners,
     eval_world_center,
+    is_collection_instance,
+    iter_world_meshes,
     resolve_camera,
     resolve_targets,
     scene_mesh_objects,
+    scene_renderable_objects,
+    set_collection_excluded,
+    split_target_names,
 )
 
 _FORMATS = {"PNG", "JPEG", "OPEN_EXR", "TIFF", "WEBP"}
@@ -104,8 +110,8 @@ def _draw_label(canvas_topdown, text, x0, y0, scale=2):
         cx += char_w
 
 
-def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
-    """Stitch 4 equal-sized PNG tiles into a labeled 2x2 contact sheet using pure numpy."""
+def _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=4):
+    """Stitch N equal-sized PNG tiles into a labeled cols×rows contact sheet using pure numpy."""
     imgs = []
     tiles_topdown = []
     try:
@@ -115,30 +121,29 @@ def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
             w, h = im.size[0], im.size[1]
             arr = np.empty(w * h * 4, dtype=np.float32)
             im.pixels.foreach_get(arr)
-            # Blender stores bottom-to-top; flip vertically for top-down composition
             arr = arr.reshape((h, w, 4))[::-1, :, :].copy()
             tiles_topdown.append(arr)
 
         th, tw, _ = tiles_topdown[0].shape
-        out_w = tw * 2 + gap
-        out_h = th * 2 + gap
+        n = len(tiles_topdown)
+        cols = max(1, min(cols, n))
+        rows = (n + cols - 1) // cols
+        out_w = tw * cols + gap * max(0, cols - 1)
+        out_h = th * rows + gap * max(0, rows - 1)
         canvas = np.empty((out_h, out_w, 4), dtype=np.float32)
         canvas[:, :, 0] = 0.06
         canvas[:, :, 1] = 0.06
         canvas[:, :, 2] = 0.075
         canvas[:, :, 3] = 1.0
 
-        placements = [
-            (0, 0),
-            (0, tw + gap),
-            (th + gap, 0),
-            (th + gap, tw + gap),
-        ]
-        for tile, label, (ry, rx) in zip(tiles_topdown, labels, placements):
+        for idx, (tile, label) in enumerate(zip(tiles_topdown, labels)):
+            r = idx // cols
+            c = idx % cols
+            ry = r * (th + gap)
+            rx = c * (tw + gap)
             canvas[ry:ry + th, rx:rx + tw, :] = tile
             _draw_label(canvas, label, rx + 8, ry + 8, scale=max(2, tw // 256))
 
-        # Flip back to Blender bottom-to-top order for save
         out_img = bpy.data.images.new(f"_bb_sheet_{uuid.uuid4().hex[:6]}", width=out_w, height=out_h, alpha=True)
         imgs.append(out_img)
         out_img.pixels.foreach_set(canvas[::-1, :, :].ravel())
@@ -153,6 +158,11 @@ def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
                 bpy.data.images.remove(im)
             except Exception:
                 pass
+
+
+def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
+    """Stitch 4 equal-sized PNG tiles into a labeled 2x2 contact sheet using pure numpy."""
+    return _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=gap)
 
 
 # ── Engine & Cycles helpers ───────────────────────────────────────────────────
@@ -452,14 +462,14 @@ def turnaround_sheet(params=None):
 
     targets_param = params.get("targets")
     if targets_param:
-        objs, err = resolve_targets(targets_param)
+        objs, err = resolve_targets(targets_param, include_instances=True)
         if err:
             return {"error": err}
-        objs = [o for o in objs if o.type == 'MESH']
+        objs = [o for o in objs if o.type == 'MESH' or is_collection_instance(o)]
     else:
-        objs = scene_mesh_objects()
+        objs = scene_renderable_objects()
     if not objs:
-        return {"error": "No visible mesh objects to frame for turnaround"}
+        return {"error": "No visible mesh or instance objects to frame for turnaround"}
 
     tile_size = max(128, min(1024, int(params.get("tile_size") or 512)))
     lens = float(params.get("lens") or 50.0)
@@ -507,6 +517,12 @@ def turnaround_sheet(params=None):
     skipped_wire = []
     tile_dir = tempfile.mkdtemp(prefix="bb_ta_")
 
+    tex_limit = params.get("texture_limit")
+    if tex_limit is not None and hasattr(scene, "cycles") and hasattr(scene.cycles, "texture_limit_render"):
+        saved["use_simplify"] = bool(scene.render.use_simplify)
+        saved["tex_limit_render"] = scene.cycles.texture_limit_render
+        scene.render.use_simplify = True
+        scene.cycles.texture_limit_render = str(tex_limit)
     try:
         try:
             engine = _pick_render_engine(scene, params.get("engine"))
@@ -558,6 +574,8 @@ def turnaround_sheet(params=None):
             if wireframe_basis == "cage":
                 # Temporarily disable SUBSURF/MULTIRES so wireframe shows crisp control-cage quads
                 for o in objs:
+                    if o.type != 'MESH':
+                        continue
                     for m in o.modifiers:
                         if m.type in ('SUBSURF', 'MULTIRES') and (m.show_viewport or m.show_render):
                             saved_subsurf_mods.append((m, bool(m.show_viewport), bool(m.show_render)))
@@ -567,6 +585,9 @@ def turnaround_sheet(params=None):
             base_radius = max(diag * (0.0018 if wireframe_basis == "cage" else 0.0013), 0.00028)
             dg = bpy.context.evaluated_depsgraph_get()
             for o in objs:
+                if o.type != 'MESH':
+                    skipped_wire.append(o.name)
+                    continue
                 oe = o.evaluated_get(dg)
                 me = oe.to_mesh()
                 ecount = len(me.edges) if me is not None else 0
@@ -653,6 +674,10 @@ def turnaround_sheet(params=None):
             scene.cycles.use_denoising = saved["cycles_denoise"]
         if saved["eevee_samples"] is not None and hasattr(scene, "eevee"):
             scene.eevee.taa_render_samples = saved["eevee_samples"]
+        if "use_simplify" in saved:
+            scene.render.use_simplify = saved["use_simplify"]
+        if "tex_limit_render" in saved and hasattr(scene.cycles, "texture_limit_render"):
+            scene.cycles.texture_limit_render = saved["tex_limit_render"]
         # Remove temporary datablocks
         for obj in temp_objs:
             data = obj.data
@@ -710,12 +735,18 @@ def render_to_file(params):
     wireframe_basis = (params.get("wireframe_basis") or "cage").lower().strip()
     saved_cam = scene.camera
     saved_override = vl.material_override
+    saved_simplify = bool(scene.render.use_simplify)
+    saved_tex_limit = getattr(scene.cycles, "texture_limit_render", None) if hasattr(scene, "cycles") else None
     saved_subsurf_mods = []
     temp_mats = []
     temp_ngs = []
     temp_mods = []
     try:
         scene.camera = cam
+        tex_limit = params.get("texture_limit")
+        if tex_limit is not None and hasattr(scene, "cycles") and hasattr(scene.cycles, "texture_limit_render"):
+            scene.render.use_simplify = True
+            scene.cycles.texture_limit_render = str(tex_limit)
         engine = params.get("engine")
         if engine:
             try:
@@ -804,6 +835,9 @@ def render_to_file(params):
                 pass
         vl.material_override = saved_override
         scene.camera = saved_cam
+        scene.render.use_simplify = saved_simplify
+        if saved_tex_limit is not None and hasattr(scene, "cycles") and hasattr(scene.cycles, "texture_limit_render"):
+            scene.cycles.texture_limit_render = saved_tex_limit
         for ng in temp_ngs:
             try:
                 bpy.data.node_groups.remove(ng)
@@ -828,10 +862,10 @@ def rig_around(params):
     if obj is None:
         return {"error": f"Object '{name}' not found"}
 
-    subj_objs, err = resolve_targets(subject)
+    subj_objs, err = resolve_targets(subject, include_instances=True)
     if err:
         return {"error": err}
-    subj_objs = [o for o in subj_objs if o.type == 'MESH'] or subj_objs
+    subj_objs = [o for o in subj_objs if o.type == 'MESH' or is_collection_instance(o)] or subj_objs
     center, diag, corners = _union_eval_bounds(subj_objs)
 
     az = float(params.get("azimuth", 35.0))
@@ -1072,8 +1106,264 @@ def dof_status(scene):
     return info
 
 
+def _make_axis_bar(name, start, end, color, thickness=0.02):
+    vec = end - start
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    obj = bpy.data.objects.new(name, me)
+    obj.location = (start + end) * 0.5
+    obj.scale = (max(abs(vec.x), thickness), max(abs(vec.y), thickness), thickness)
+    mat = bpy.data.materials.new(name=f"_BB_CalMat_{uuid.uuid4().hex[:5]}")
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None)
+    if bsdf is not None:
+        bsdf.inputs['Base Color'].default_value = (*color, 1.0)
+        bsdf.inputs['Emission Color'].default_value = (*color, 1.0)
+        bsdf.inputs['Emission Strength'].default_value = 3.0
+    obj.data.materials.append(mat)
+    return obj, mat
+
+
+def calibrate_assets(params=None):
+    """Render an orientation & scale contact sheet (+X red, +Y green axis bars) for up to 12
+    assets (objects, Collection Instances, or `Proto_*` collections). Each asset is framed
+    in isolation with zero occlusion from neighbors."""
+    params = params or {}
+    targets_param = (params.get("targets") or "").strip()
+    entries = []  # (label, obj_or_None, proto_col_or_None)
+
+    if targets_param:
+        for nm in split_target_names(targets_param):
+            o = bpy.data.objects.get(nm)
+            c = bpy.data.collections.get(nm)
+            if o is not None and (o.type == 'MESH' or is_collection_instance(o)):
+                entries.append((o.name, o, None))
+            elif c is not None:
+                if c.name == "_BB_Prototypes" or c.name == "_SimReady_Prototypes":
+                    for sc in c.children:
+                        entries.append((sc.name.replace("Proto_", ""), None, sc))
+                elif c.name.startswith("Proto_"):
+                    entries.append((c.name.replace("Proto_", ""), None, c))
+                else:
+                    for member in c.all_objects:
+                        if member.type == 'MESH' or is_collection_instance(member):
+                            entries.append((member.name, member, None))
+            else:
+                return {"error": f"Calibration target '{nm}' not found"}
+    else:
+        for proto_root_name in ("_BB_Prototypes", "_SimReady_Prototypes"):
+            pr = bpy.data.collections.get(proto_root_name)
+            if pr is not None and pr.children:
+                for sc in pr.children:
+                    entries.append((sc.name.replace("Proto_", ""), None, sc))
+                break
+        if not entries:
+            for o in scene_renderable_objects():
+                entries.append((o.name, o, None))
+
+    if not entries:
+        return {"error": "No meshes, instances, or prototype collections found to calibrate"}
+    entries = entries[:12]
+
+    tile_size = max(160, min(768, int(params.get("tile_size") or 512)))
+    samples = max(1, int(params.get("samples") or 16))
+    az = float(params.get("azimuth", 26.0))
+    el = float(params.get("elevation", 22.0))
+    out_path = params.get("filepath")
+    if out_path:
+        out_path = os.path.abspath(os.path.expanduser(out_path))
+    else:
+        base_dir = os.path.expanduser("~/blender-designs/turnarounds")
+        os.makedirs(base_dir, exist_ok=True)
+        out_path = os.path.join(base_dir, f"calibrate_{uuid.uuid4().hex[:6]}.png")
+
+    scene = bpy.context.scene
+    saved = {
+        "engine": scene.render.engine,
+        "rx": scene.render.resolution_x,
+        "ry": scene.render.resolution_y,
+        "rp": scene.render.resolution_percentage,
+        "fmt": scene.render.image_settings.file_format,
+        "filepath": scene.render.filepath,
+        "camera": scene.camera,
+        "world": scene.world,
+        "cycles_samples": scene.cycles.samples if hasattr(scene, "cycles") else None,
+        "cycles_denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None,
+        "simplify": bool(scene.render.use_simplify),
+        "tex_limit": getattr(scene.cycles, "texture_limit_render", None) if hasattr(scene, "cycles") else None,
+    }
+    saved_hide_render = [(o, bool(o.hide_render)) for o in scene.objects]
+    temp_objs = []
+    temp_mats = []
+    temp_worlds = []
+    tile_dir = tempfile.mkdtemp(prefix="bb_cal_")
+    tile_paths = []
+    labels = []
+    assets_meta = []
+
+    try:
+        try:
+            engine = _pick_render_engine(scene, params.get("engine"))
+        except TypeError:
+            return {"error": f"render engine unavailable; available: {_available_engines()}"}
+
+        scene.render.resolution_x = tile_size
+        scene.render.resolution_y = tile_size
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'PNG'
+        if params.get("texture_limit") is not None and hasattr(scene, "cycles") and hasattr(scene.cycles, "texture_limit_render"):
+            scene.render.use_simplify = True
+            scene.cycles.texture_limit_render = str(params["texture_limit"])
+        if engine == 'CYCLES':
+            scene.cycles.samples = samples
+            scene.cycles.use_denoising = True
+
+        tw = _make_neutral_world()
+        temp_worlds.append(tw)
+        scene.world = tw
+
+        cam_data = bpy.data.cameras.new(name="_BB_CalCam")
+        cam_data.lens = 38.0
+        cam_obj = bpy.data.objects.new(name="_BB_CalCam", object_data=cam_data)
+        scene.collection.objects.link(cam_obj)
+        temp_objs.append(cam_obj)
+        scene.camera = cam_obj
+
+        for idx, (lbl, obj, pcol) in enumerate(entries):
+            # Hide every existing scene object during this isolated tile
+            for o, _prev in saved_hide_render:
+                o.hide_render = True
+
+            spawned = []
+            target_obj = obj
+            if pcol is not None:
+                emp = bpy.data.objects.new(f"_BB_CalInst_{idx}", None)
+                emp.instance_type = 'COLLECTION'
+                emp.instance_collection = pcol
+                scene.collection.objects.link(emp)
+                temp_objs.append(emp)
+                spawned.append(emp)
+                target_obj = emp
+            else:
+                target_obj.hide_render = False
+            for mo, _m in iter_world_meshes(target_obj):
+                mo.hide_render = False
+            bpy.context.view_layer.update()
+
+            center, diag, corners = _union_eval_bounds([target_obj])
+            bb = eval_world_bbox(target_obj)
+            dims = [round(bb[i + 3] - bb[i], 4) for i in range(3)]
+            axis_len = max(0.25, diag * 0.45)
+            thick = max(0.012, diag * 0.015)
+            base_pt = mathutils.Vector((center.x, center.y, bb[2] + thick * 0.5))
+            ax_x, mx = _make_axis_bar(f"_BB_CalX_{idx}", base_pt, base_pt + mathutils.Vector((axis_len, 0, 0)), (1.0, 0.1, 0.1), thick)
+            ax_y, my = _make_axis_bar(f"_BB_CalY_{idx}", base_pt, base_pt + mathutils.Vector((0, axis_len, 0)), (0.1, 1.0, 0.1), thick)
+            scene.collection.objects.link(ax_x)
+            scene.collection.objects.link(ax_y)
+            temp_objs.extend([ax_x, ax_y])
+            temp_mats.extend([mx, my])
+            spawned.extend([ax_x, ax_y])
+
+            lights = _spawn_studio_rig(scene, center, max(diag, 0.4))
+            temp_objs.extend(lights)
+            spawned.extend(lights)
+
+            cam_data.clip_start = max(0.001, diag * 0.002)
+            cam_data.clip_end = max(100.0, diag * 100.0)
+            dist = fit_camera_distance(cam_data, corners, center, az, el, tile_size, tile_size, fill=0.70)
+            dir_from, _, _, _ = _camera_basis_from_angles(az, el)
+            _aim_object_at(cam_obj, center + dir_from * dist, center)
+
+            tp = os.path.join(tile_dir, f"cal_{idx}.png")
+            scene.render.filepath = tp
+            bpy.ops.render.render(write_still=True)
+            tile_paths.append(tp)
+            labels.append(lbl[:24])
+            assets_meta.append({
+                "name": lbl,
+                "dims": dims,
+                "type": "PROTO" if pcol is not None else ("INSTANCE" if is_collection_instance(obj) else obj.type),
+            })
+
+            # Hide/remove per-tile temporary objects before next tile
+            for s in spawned:
+                if pcol is not None or s is not target_obj:
+                    s.hide_render = True
+
+        n = len(tile_paths)
+        cols = 1 if n == 1 else (2 if n <= 4 else (3 if n <= 9 else 4))
+        out_w, out_h = _compose_grid_sheet(tile_paths, labels, out_path, cols=cols)
+        return {
+            "success": True,
+            "filepath": out_path,
+            "bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
+            "resolution": [out_w, out_h],
+            "cols": cols,
+            "count": n,
+            "assets": assets_meta,
+        }
+    finally:
+        for o, prev in saved_hide_render:
+            try:
+                o.hide_render = prev
+            except Exception:
+                pass
+        scene.camera = saved["camera"]
+        scene.world = saved["world"]
+        scene.render.engine = saved["engine"]
+        scene.render.resolution_x = saved["rx"]
+        scene.render.resolution_y = saved["ry"]
+        scene.render.resolution_percentage = saved["rp"]
+        scene.render.image_settings.file_format = saved["fmt"]
+        scene.render.filepath = saved["filepath"]
+        scene.render.use_simplify = saved["simplify"]
+        if saved["tex_limit"] is not None and hasattr(scene, "cycles") and hasattr(scene.cycles, "texture_limit_render"):
+            scene.cycles.texture_limit_render = saved["tex_limit"]
+        if saved["cycles_samples"] is not None:
+            scene.cycles.samples = saved["cycles_samples"]
+        if saved["cycles_denoise"] is not None:
+            scene.cycles.use_denoising = saved["cycles_denoise"]
+        for obj in temp_objs:
+            data = obj.data
+            try:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            except Exception:
+                pass
+            if data is not None:
+                try:
+                    if isinstance(data, bpy.types.Camera):
+                        bpy.data.cameras.remove(data)
+                    elif isinstance(data, bpy.types.Light):
+                        bpy.data.lights.remove(data)
+                    elif isinstance(data, bpy.types.Mesh):
+                        bpy.data.meshes.remove(data)
+                except Exception:
+                    pass
+        for mat in temp_mats:
+            try:
+                bpy.data.materials.remove(mat)
+            except Exception:
+                pass
+        for tw in temp_worlds:
+            try:
+                bpy.data.worlds.remove(tw)
+            except Exception:
+                pass
+        try:
+            for fn in os.listdir(tile_dir):
+                os.remove(os.path.join(tile_dir, fn))
+            os.rmdir(tile_dir)
+        except Exception:
+            pass
+
+
 TOOLS = {
     "turnaround_sheet": turnaround_sheet,
+    "calibrate_assets": calibrate_assets,
     "render_to_file": render_to_file,
     "rig_around": rig_around,
     "render_settings": render_settings,
