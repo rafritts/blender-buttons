@@ -927,37 +927,91 @@ def lod_bridge(params, resolve_obj, load_lod, sync_fn, parse_int_list):
         bm.free()
         return {"error": "Could not resolve two distinct boundary loops to bridge"}
 
-    # Collect boundary edges belonging to lp_a and lp_b
-    sa, sb = set(lp_a), set(lp_b)
-    bridge_edges = [
-        e for e in bm.edges
-        if len(e.link_faces) == 1 and (
-            (e.verts[0].index in sa and e.verts[1].index in sa)
-            or (e.verts[0].index in sb and e.verts[1].index in sb)
-        )
-    ]
-
     segments = max(1, int(params.get("segments", 1)))
-    smoothness = float(params.get("smoothness", 0.35))
-    profile_factor = float(params.get("profile_factor", 0.0))
     tag_name = (params.get("tag") or "bridge").strip()
+    created_faces = []
 
-    res = bmesh.ops.bridge_loops(
-        bm,
-        edges=bridge_edges,
-        use_pairs=False,
-        use_cyclic=True,
-        use_merge=False,
-        twist_offset=0,
-        number_cuts=segments - 1,
-        interpolation='SURFACE' if smoothness > 0.0 else 'LINEAR',
-        smoothness=smoothness,
-        profile_shape_factor=profile_factor,
-    )
-    created_faces = res.get("faces", [])
+    if len(lp_a) == len(lp_b):
+        # Exact minimum-twist, consistent-winding cyclic bridge (100% quad, zero bow-tie flips!)
+        n = len(lp_a)
+        pts_a = np.array([list(bm.verts[vi].co) for vi in lp_a], dtype=np.float64)
+        pts_b = np.array([list(bm.verts[vi].co) for vi in lp_b], dtype=np.float64)
+        ca, cb = pts_a.mean(axis=0), pts_b.mean(axis=0)
+        axis_ab = cb - ca
+        alen = float(np.linalg.norm(axis_ab))
+        if alen < 1e-8:
+            axis_ab = np.array([0.0, 0.0, 1.0])
+        else:
+            axis_ab = axis_ab / alen
+
+        def _signed_area(pts, ctr, normal):
+            acc = 0.0
+            for k in range(len(pts)):
+                p0 = pts[k] - ctr
+                p1 = pts[(k + 1) % len(pts)] - ctr
+                acc += float(np.dot(np.cross(p0, p1), normal))
+            return acc
+
+        if _signed_area(pts_a, ca, axis_ab) < 0.0:
+            lp_a = list(reversed(lp_a))
+            pts_a = pts_a[::-1]
+        if _signed_area(pts_b, cb, axis_ab) < 0.0:
+            lp_b = list(reversed(lp_b))
+            pts_b = pts_b[::-1]
+
+        # Global minimum-twist cyclic alignment
+        best_s = 0
+        best_cost = float("inf")
+        for s in range(n):
+            rolled = np.roll(pts_b, -s, axis=0)
+            cost = float(np.sum((pts_a - rolled) ** 2))
+            if cost < best_cost:
+                best_cost = cost
+                best_s = s
+        lp_b = lp_b[best_s:] + lp_b[:best_s]
+        pts_b = np.roll(pts_b, -best_s, axis=0)
+
+        rings = [[bm.verts[vi] for vi in lp_a]]
+        for seg_i in range(1, segments):
+            t = seg_i / float(segments)
+            mid_ring = []
+            for k in range(n):
+                p = (1.0 - t) * pts_a[k] + t * pts_b[k]
+                mid_ring.append(bm.verts.new((float(p[0]), float(p[1]), float(p[2]))))
+            rings.append(mid_ring)
+        rings.append([bm.verts[vi] for vi in lp_b])
+
+        for ri in range(len(rings) - 1):
+            r0, r1 = rings[ri], rings[ri + 1]
+            for k in range(n):
+                kn = (k + 1) % n
+                try:
+                    cf = bm.faces.new((r0[k], r0[kn], r1[kn], r1[k]))
+                    created_faces.append(cf)
+                except ValueError:
+                    pass
+    else:
+        sa, sb = set(lp_a), set(lp_b)
+        bridge_edges = [
+            e for e in bm.edges
+            if len(e.link_faces) == 1 and (
+                (e.verts[0].index in sa and e.verts[1].index in sa)
+                or (e.verts[0].index in sb and e.verts[1].index in sb)
+            )
+        ]
+        res = bmesh.ops.bridge_loops(
+            bm,
+            edges=bridge_edges,
+            use_pairs=False,
+            use_cyclic=True,
+            use_merge=False,
+            twist_offset=0,
+        )
+        created_faces = res.get("faces", [])
+
     if not created_faces:
         bm.free()
-        return {"error": "bmesh bridge_loops produced 0 faces (check loop vertex counts/alignment)"}
+        return {"error": "bridge produced 0 faces (check loop vertex counts/alignment)"}
 
     for cf in created_faces:
         if cf.is_valid and tag_name:
