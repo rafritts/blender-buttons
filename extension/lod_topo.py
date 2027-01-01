@@ -188,13 +188,27 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
         src_fids = []
         straddle_fids = []
         for fi, f in enumerate(f0):
+            # Skip any pre-existing degenerate faces cleanly
+            if len(set(int(vi) for vi in f)) != len(f):
+                continue
             xs = [float(V0[int(vi), 0]) for vi in f]
-            has_pos = any(x > ctr_tol for x in xs)
-            has_neg = any(x < -ctr_tol for x in xs)
-            if has_pos and has_neg:
-                straddle_fids.append(fi)
-            elif (has_pos or not has_neg) if from_pos else (has_neg or not has_pos):
+            n_src = sum(1 for x in xs if (x > ctr_tol if from_pos else x < -ctr_tol))
+            n_opp = sum(1 for x in xs if (x < -ctr_tol if from_pos else x > ctr_tol))
+            if n_opp == 0:
+                # Pure source-half or centerline face
                 src_fids.append(fi)
+            elif n_src == 0:
+                # Pure opposite-half face -> replaced by mirrored source half
+                continue
+            elif n_src == n_opp:
+                # Balanced centerline-straddling quad (e.g., 2 verts +X, 2 verts -X)
+                straddle_fids.append(fi)
+            elif n_src > n_opp:
+                # Source-half face with 1 vertex slightly poking across X=0 -> keep & clamp on X=0
+                src_fids.append(fi)
+            else:
+                # Opposite-half face with 1 vertex slightly poking across X=0 -> discard cleanly
+                continue
         if not src_fids and not straddle_fids:
             return {"error": f"No L0 faces found on {src_side} side"}
 
@@ -206,7 +220,12 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
             if old_vi in src_to_new:
                 return src_to_new[old_vi]
             p = V0[old_vi]
-            x = 0.0 if abs(float(p[0])) <= ctr_tol else float(p[0])
+            px = float(p[0])
+            # Clamp centerline & slightly wrong-sign vertices cleanly onto X=0
+            if abs(px) <= ctr_tol or (px < 0.0 if from_pos else px > 0.0):
+                x = 0.0
+            else:
+                x = px
             idx = len(new_v0)
             new_v0.append([round(x, 6), round(float(p[1]), 6), round(float(p[2]), 6)])
             src_to_new[old_vi] = idx
@@ -218,10 +237,11 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
             if old_vi in mir_to_new:
                 return mir_to_new[old_vi]
             p = V0[old_vi]
-            if abs(float(p[0])) <= ctr_tol:
+            px = float(p[0])
+            if abs(px) <= ctr_tol or (px < 0.0 if from_pos else px > 0.0):
                 return _get_src_v(old_vi)
             idx = len(new_v0)
-            new_v0.append([round(-float(p[0]), 6), round(float(p[1]), 6), round(float(p[2]), 6)])
+            new_v0.append([round(-px, 6), round(float(p[1]), 6), round(float(p[2]), 6)])
             mir_to_new[old_vi] = idx
             return idx
 
@@ -237,23 +257,28 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
         for fi in src_fids:
             f = f0[fi]
             # Source half face
+            fs = [_get_src_v(int(vi)) for vi in f]
+            fm = [_get_mir_v(int(vi)) for vi in reversed(f)]
+            if len(set(fs)) != len(fs) or len(set(fm)) != len(fm):
+                continue
             nfi_s = len(new_f0)
-            new_f0.append([_get_src_v(int(vi)) for vi in f])
+            new_f0.append(fs)
             for t in f_to_tags.get(fi, ()):
                 new_tags.setdefault(t, []).append(nfi_s)
             # Mirrored half face (reversed winding preserves outward normal!)
             nfi_m = len(new_f0)
-            new_f0.append([_get_mir_v(int(vi)) for vi in reversed(f)])
+            new_f0.append(fm)
             for t in f_to_tags.get(fi, ()):
                 new_tags.setdefault(_mirror_tag(t), []).append(nfi_m)
 
-        # Keep straddling X=0 centerline faces once (symmetrized by pairing opp-side verts to src-side verts)
+        # Keep balanced straddling X=0 centerline faces once (strict 1-to-1 distinct matching!)
         for fi in straddle_fids:
             f = f0[fi]
             src_vs = [
                 int(vi) for vi in f
-                if ((float(V0[int(vi), 0]) >= -ctr_tol) if from_pos else (float(V0[int(vi), 0]) <= ctr_tol))
+                if ((float(V0[int(vi), 0]) > ctr_tol) if from_pos else (float(V0[int(vi), 0]) < -ctr_tol))
             ]
+            used_mir_sv = set()
             new_face = []
             for vi in f:
                 vi = int(vi)
@@ -262,10 +287,16 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
                 if on_src:
                     new_face.append(_get_src_v(vi))
                 else:
-                    # Match to closest source-side vert in this face by mirrored coords
+                    # Strictly distinct 1-to-1 match to an unused source-side vert in this face
                     q = np.array([-x, float(V0[vi, 1]), float(V0[vi, 2])])
-                    best_sv = min(src_vs, key=lambda sv: float(np.linalg.norm(V0[sv] - q)))
+                    cands = [sv for sv in src_vs if sv not in used_mir_sv]
+                    if not cands:
+                        break
+                    best_sv = min(cands, key=lambda sv: float(np.linalg.norm(V0[sv] - q)))
+                    used_mir_sv.add(best_sv)
                     new_face.append(_get_mir_v(best_sv))
+            if len(new_face) != len(f) or len(set(new_face)) != len(new_face):
+                continue
             nfi_c = len(new_f0)
             new_f0.append(new_face)
             for t in f_to_tags.get(fi, ()):

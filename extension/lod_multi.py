@@ -266,11 +266,34 @@ def _diagnose_single(obj, params, load_lod, eval_fn, bvh_cache=None):
                 "clip_by_region": dict(sorted(clip_by_reg.items(), key=lambda kv: -kv[1])[:6]),
             })
 
+    # 0. Exact L0 topology health check (catches degenerate faces, open holes, non-manifold edges instantly!)
+    f0_raw = data.get("f0") or []
+    l0_degen = 0
+    l0_edge_cnt = {}
+    for f in f0_raw:
+        if len(set(f)) != len(f):
+            l0_degen += 1
+        m = len(f)
+        for c in range(m):
+            a, b = int(f[c]), int(f[(c + 1) % m])
+            ek = (a, b) if a < b else (b, a)
+            l0_edge_cnt[ek] = l0_edge_cnt.get(ek, 0) + 1
+    l0_bnd = sum(1 for c in l0_edge_cnt.values() if c == 1)
+    l0_nonman = sum(1 for c in l0_edge_cnt.values() if c > 2)
+
     out = {
         "success": True,
         "object": obj.name,
         "level": lvl,
         "verts": len(V),
+        "topology": {
+            "l0_verts": len(data.get("v0") or []),
+            "l0_faces": len(f0_raw),
+            "degenerate_faces": l0_degen,
+            "boundary_edges": l0_bnd,
+            "non_manifold_edges": l0_nonman,
+            "watertight_manifold": (l0_degen == 0 and l0_bnd == 0 and l0_nonman == 0),
+        },
         "self_intersection_pairs": self_count if check_self else None,
         "self_intersections_by_region": self_regions_out,
         "clearance": clearance_reports,

@@ -647,6 +647,24 @@ r_tp = run("turnaround_sheet", style="shaded", preset="proportions", grid_heads=
 check("turnaround_sheet(preset='proportions', grid_heads=True) succeeded",
       r_tp.get("success") and os.path.isfile(prop_png) and os.path.getsize(prop_png) > 2000, r_tp)
 
+print("== 16. rebuild_half Crossing-X=0 Guard & lod_diagnose Topology Health ==")
+# Push one -X vertex on LoftTorso slightly across X=0 (+1.5mm) so -X faces barely cross X=0
+obj_lt = bpy.data.objects["LoftTorso"]
+d_lt = lod_mod._load_lod(obj_lt)
+neg_idx = min((i for i, p in enumerate(d_lt["v0"]) if p[0] < -0.005), key=lambda i: abs(d_lt["v0"][i][0]))
+d_lt["v0"][neg_idx][0] = 0.0015  # 1.5mm across X=0 (> ctr_tol=0.8mm)!
+lod_mod._sync_blender_mesh(obj_lt, d_lt)
+r_sym16 = run("lod_symmetrize", target="LoftTorso", source_side="+X", rebuild_half=True)
+r_diag16 = run("lod_diagnose", target="LoftTorso", level=2, check_self=True)
+topo16 = r_diag16.get("topology") or {}
+check("rebuild_half discards opposite-half faces poking across X=0 with 0 degenerate/non-manifold faces",
+      r_sym16.get("success") and r_diag16.get("success")
+      and topo16.get("degenerate_faces") == 0
+      and topo16.get("non_manifold_edges") == 0
+      and topo16.get("boundary_edges") == 0
+      and topo16.get("watertight_manifold") is True,
+      (r_sym16, r_diag16))
+
 print(f"\nLOD E2E SUMMARY: {passed} passed, {len(failures)} failed")
 if failures:
     for lbl, det in failures:
