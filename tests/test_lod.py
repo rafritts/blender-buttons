@@ -369,6 +369,17 @@ run("open_design", path=blend_cr)
 st_sc = run("lod_status", target="SharpCube")
 check("creases survived .blend save/reopen", st_sc.get("success") and (st_sc["levels"][0].get("stored_creases") or 0) == len(uniq_top), st_sc)
 
+print("== 10. Multi-face (2x2) lod_branch leaves zero loose verts ==")
+reset_empty()
+mb = run("lod_create_box", name="MultiBranch", size_mm=[80.0, 80.0, 40.0], nx=2, ny=2, nz=2, levels=2, tag="body", on_floor=True)
+front4 = ",".join(str(x) for x in mb["side_faces"]["front"])
+br4 = run("lod_branch", target="MultiBranch", faces=front4, inset=0.0, steps=3, length_mm=60.0, taper=0.7, tag="arm")
+check("multi-face 2x2 branch succeeded", br4.get("success"), br4)
+vr_mb = run("validate_run", targets="MultiBranch")
+qr_mb = run("quality_report", targets="MultiBranch")
+check("multi-face 2x2 branch has 0 loose verts and passes validate",
+      vr_mb.get("passed") is True and qr_mb["reports"][0]["loose_verts"] == 0, (vr_mb, qr_mb["reports"][0]))
+
 print(f"\nLOD E2E SUMMARY: {passed} passed, {len(failures)} failed")
 if failures:
     for lbl, det in failures:

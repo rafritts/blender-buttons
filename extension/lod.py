@@ -1213,6 +1213,13 @@ def lod_branch(params):
         old_to_del = [f for f in cur_cap if f.is_valid and f not in next_cap_set]
         if old_to_del:
             bmesh.ops.delete(bm, geom=old_to_del, context='FACES_ONLY')
+            # Multi-face caps (e.g. 2x2 or 4x2) leave interior edges/verts with 0 linked faces
+            loose_e = [e for e in bm.edges if e.is_valid and not e.link_faces]
+            if loose_e:
+                bmesh.ops.delete(bm, geom=loose_e, context='EDGES_FACES')
+            loose_v = [v for v in bm.verts if v.is_valid and not v.link_faces]
+            if loose_v:
+                bmesh.ops.delete(bm, geom=loose_v, context='VERTS')
 
         # Decompose cap ring in previous frame and re-express rigidly in rotated+scaled new frame
         cap_center = sum((v.co for v in new_verts), Vector((0.0, 0.0, 0.0))) / max(len(new_verts), 1)
