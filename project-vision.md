@@ -1,25 +1,22 @@
 # Project Vision — Blender Buttons
 
-Frontier models can author clean `bmesh` geometry, Geometry Nodes, and procedural Principled BSDF shader graphs directly in Python. What breaks in practice is not authoring syntax — it is working **blind**: misplaced parts, hidden interpenetrations, inverted normals, unapplied non-uniform scale, broken node links, empty scatters, and triangle soup.
+Frontier models handle multi-part hard-surface assemblies and procedural scripts well, yet still break down on **continuous, branching organic/stylized meshes** (a hand, a face, a character body) — not because coordinates themselves are unreadable, but because **world-space dead reckoning** and **thousands of coupled vertices** exceed what an LLM can reason over at once.
 
-**Blender Buttons** is a small MCP server and Blender 5.x extension built around giving an LLM ground-truth perception, quality gates, visual checkpointing, and transactional safety over a live Blender instance.
+**Blender Buttons** centers on **multiresolution LOD + derived local-frame authoring (`lod`)** backed by phased `bpy`/`bmesh` execution (`exec`), structural + topology quality gates (`validate`), tactile calipers (`feel`), and visual patch/turnaround inspection (`inspect`).
 
-## The Four Pillars
+## Core Pillars
 
-1. **Phased, transactional authoring (`exec`):**
-   Models build in clean phases (`bmesh` silhouette → modifiers & Geometry Nodes → UVs & shaders → lighting & camera). Every `exec` runs with `__name__ == "__main__"`, exposes ergonomic `bb.*` helpers, captures stdout, diffs real pre/post scene state (`created`, `touched`, `deleted`, materials, collections), commits as one undoable unit with snapshot-verified undo/redo convergence, and rolls back automatically on exceptions, `dry_run=True`, or `strict=True`.
+1. **Multiresolution LOD + Local-Frame Authoring (`lod` & `bb.lod.*`):**
+   - Continuous meshes are stored as exact **Catmull-Clark multiresolution pyramids** (`L0 → L1 → … → Lmax`) persisted on the `.blend` mesh datablock.
+   - Every finer level stores sparse offsets in the **local tangent frame** of its smooth subdivided parent, so editing at **any** LOD level propagates ("follows along") cleanly through all finer levels with zero T-junctions and zero discarded detail.
+   - Zooming into any region, seam (`seam="thumb,palm"`), or face patch opens a **~15–60 vertex window** in a deterministic, metric-unit (**mm**) local coordinate frame `(origin, +X, +Y, +Z)`, paired with `lod op=view` (patch highlighted over neutral clay + true quad wireframe + RGB local axis bars).
+   - LOD-0 branching topology can be bootstrapped cleanly via `lod op=create_box` + `lod op=branch`, `lod op=from_skeleton`, or `lod op=init` on any `bmesh` cage.
 
-2. **Forced correctness & anti-triangle-soup quality (`validate`):**
-   Structural defects (z-fighting, below-floor dips, closed-mesh signed-volume inverted normals, degenerate faces, non-manifold edges, self-intersections, Euler inconsistencies) are checked automatically on every phase. Intentional relationships (clipping, open boundaries, self-intersections, below-floor bodies) use positive, bidirectional `expect` tripwires instead of blind ignores. Quality gates track quad/tri/ngon ratios, high-valence poles, loose geometry, unapplied/non-uniform/negative scale, UV presence/OOB/stretch, Geometry Nodes zero-output modifiers, unlinked Material Outputs, and evaluated GN instance counts.
+2. **Phased, transactional authoring (`exec`):**
+   Runs Python/`bpy`/`bmesh` with `bb.*` (including `bb.lod.*`), real pre/post scene diffing, single-step undo, and automatic rollback on exceptions, `dry_run=True`, or `strict=True`.
 
-3. **Tactile perception & deep introspection (`feel`, `look`, `scene op=inspect`):**
-   Exact BVH calipers replace coordinate guessing: `resting` (handles concave dishes and tilted objects across rims), `contacts`, `clearance`, `distance`, `gap`, `aligned`, `symmetry`, `profile`, `section`, `silhouette`, `aim`, `radial`, and named vertex-group handles. `look` opens recursive salience landmark windows on imported or unfamiliar meshes. `scene op=inspect` returns a concise dossier of transforms, modifiers and RNA/GN params, traced shader node chains, vertex groups, shape keys, and UV layers.
+3. **Forced correctness & anti-triangle-soup quality (`validate` + `feel`):**
+   Structural checks (z-fighting, below-floor, signed-volume inverted normals, degenerate faces, non-manifold edges, self-intersections, Euler consistency, clipping) + quad/pole/UV/GN/shader quality gates + exact BVH calipers (`resting`, `contacts`, `clearance`, `profile`, `section`, `silhouette`).
 
 4. **Visual checkpointing & shared-canvas safety (`inspect`, `history`, `connect`):**
-   `inspect op=turnaround` renders labeled 2×2 contact sheets in `clay` (silhouette and lighting), `wireframe` (true control-cage quad edge flow via Geometry Nodes, or evaluated density), and `shaded` modes — returning inline MCP images directly alongside compact receipts. An external-mutation interlock detects human UI edits between calls and pauses mutations until the agent re-grounds and acknowledges, keeping a live Blender desktop window a safe shared canvas.
-
-## Partnership Model
-
-- **Human** owns taste, artistic direction, and live viewport review.
-- **Agent** owns precision, clean topology, mechanical verification, and fast iteration.
-- **Server** owns ground truth, guardrails, transactional safety, and honest reporting.
+   2×2 contact sheets (`lod op=view` patch focus + RGB axes, and `inspect op=turnaround` clay / true-quad wireframe / shaded) returned inline as MCP images, with external-mutation interlock safety over a live Blender window.

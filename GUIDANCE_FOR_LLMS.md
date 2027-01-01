@@ -1,8 +1,19 @@
 # Blender Buttons — Guidance for LLMs
 
-## Core Loop
+## Continuous Mesh Loop (`lod` — Multiresolution Local-Frame Authoring)
 
-1. **Block out clean quads (`exec`):** Author primary silhouettes with `bmesh`, Subdivision Surface, Mirror, and Solidify. Keep base cages low-poly and quad-dominant.
+1. **Bootstrap LOD 0 cleanly:** Create a subdivided base cage (`lod op=create_box`) + grow branching parts (`lod op=branch` with `inset`, `segments`, and `tag_name`), generate from a 1D bone graph (`lod op=from_skeleton`), or promote any `bmesh` cage (`lod op=init levels=2`).
+2. **Work at every LOD in ~15–60 vert local-frame windows (`lod op=open` / `zoom` / `up`):**
+   - Select by semantic region (`region="index"`), junction seam (`seam="thumb,palm"`), or explicit faces (`faces="4,5"`).
+   - Every window reports vertices in **true millimeters** inside a deterministic local frame (`auto-protrusion` for limbs/fingers, `auto-patch` with `+Z` outward normal for surface patches and seams).
+   - Call `lod op=view` to inspect a 2×2 sheet highlighting the active patch in coral-amber over neutral clay with quad wireframe and RGB local axes (`+X` red, `+Y` green, `+Z` blue).
+3. **Edit at any LOD — finer details follow along (`lod op=edit`):**
+   - Use `set_coords`, `delta`, `push` (along outward normal), `translate`/`scale`/`rotate_deg` (with border falloff), and `smooth_iters`.
+   - Every finer level stores tangent-frame offsets relative to its smooth subdivided parent, so coarse edits carry all finer detail smoothly with zero T-junctions and zero discarded work.
+
+## Phased Scripting Loop (`exec`)
+
+1. **Block out clean quads (`exec`):** Author primary silhouettes with `bmesh`, `bb.lod.*`, Subdivision Surface, Mirror, and Solidify. Keep base cages low-poly and quad-dominant.
 2. **Read the receipt (`validate` + `feel`):** Every `exec` reports exact `created`/`touched`/`deleted`, scoped structural validation (with region hints on clips), and topology/UV/GN/shader quality warnings. Use `feel op=resting` and `feel op=contacts` for exact grounding and clearance.
 3. **Inspect visually (`inspect op=turnaround`):**
    - `style="clay"` — proportions, silhouette, grounding under neutral 3-point light.

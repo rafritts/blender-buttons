@@ -345,7 +345,13 @@ NO_LOG_TOOLS = {
     "list_handles",
     "resolve_handle",
     "accept_handle",
-    "look_window",
+    "lod_open",
+    "lod_zoom",
+    "lod_up",
+    "lod_read",
+    "lod_status",
+    "lod_reset",
+    "lod_focus_sheet",
     "render_settings",
     "turnaround_sheet",
     "calibrate_assets",
@@ -397,7 +403,13 @@ NO_STATUS_TOOLS = {
     "list_handles",
     "resolve_handle",
     "accept_handle",
-    "look_window",
+    "lod_open",
+    "lod_zoom",
+    "lod_up",
+    "lod_read",
+    "lod_status",
+    "lod_reset",
+    "lod_focus_sheet",
     "render_settings",
     "turnaround_sheet",
     "calibrate_assets",
@@ -444,8 +456,8 @@ def reset_history_state():
     except Exception:
         pass
     try:
-        from . import windows
-        windows.reset()
+        from . import lod
+        lod.reset()
     except Exception:
         pass
 

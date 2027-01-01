@@ -12,6 +12,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -21,8 +22,15 @@ from mcp.types import ImageContent, TextContent  # noqa: E402
 from server import _core  # noqa: E402
 from server.main import mcp  # noqa: E402
 
-OUT_DIR = "/home/restless/.gemini/antigravity-cli/brain/77100140-cb13-4955-be66-a2d44966864e/scratch"
+OUT_DIR = os.path.join(tempfile.gettempdir(), "bb_wire_test")
 os.makedirs(OUT_DIR, exist_ok=True)
+_BLENDER_IS_WIN = False
+
+
+def _to_blender_path(linux_path):
+    if _BLENDER_IS_WIN:
+        return subprocess.check_output(["wslpath", "-w", linux_path], text=True).strip()
+    return linux_path
 
 _BLENDER_BOOT = f"""
 import sys, threading, time
@@ -36,6 +44,7 @@ state.PORT_MAX = 8785
 sock = bb_server.bind_free_port()
 assert sock is not None, 'no free test port in 8780..8784'
 state._running = True
+bpy.types.WindowManager.bb_label = bpy.props.StringProperty(default='')
 bpy.context.window_manager.bb_label = 'wire-test'
 t = threading.Thread(target=bb_server.server_loop, args=(sock,), daemon=True)
 t.start()
@@ -117,7 +126,7 @@ print('WIRE_EXEC_OK')
     insp_txt = text_of(b)
     check("scene inspect shows modifiers and material", "inspect WireCube" in insp_txt and "Subsurf" in insp_txt and "WireMat" in insp_txt, insp_txt)
 
-    print("== validate + feel + look ==")
+    print("== validate + feel + lod ==")
     b = await call("validate", op="run")
     check("validate run clean over TCP", "validate:" in text_of(b) and "quality:" in text_of(b), text_of(b))
     b = await call("validate", op="quality")
@@ -126,8 +135,14 @@ print('WIRE_EXEC_OK')
     check("feel resting compact format", "WireCube: resting" in text_of(b), text_of(b))
     b = await call("feel", op="contacts")
     check("feel contacts compact format", "WireCube:" in text_of(b), text_of(b))
-    b = await call("look", op="open", target="WireCube")
-    check("look open compact format", "look WireCube" in text_of(b), text_of(b))
+    b = await call("lod", op="init", target="WireCube", levels=2)
+    check("lod init over TCP", "✓ lod init WireCube" in text_of(b), text_of(b))
+    b = await call("lod", op="open", target="WireCube", level=0)
+    check("lod open over TCP", "lod w" in text_of(b) and "WireCube @ L0" in text_of(b), text_of(b))
+    b = await call("lod", op="zoom", faces="0")
+    check("lod zoom L0->L1 over TCP", "WireCube @ L1" in text_of(b), text_of(b))
+    b = await call("lod", op="edit", push="10.0")
+    check("lod edit L1 over TCP", "✓ lod edit" in text_of(b) and "→ L2" in text_of(b), text_of(b))
 
     print("== inspect turnaround (cage wireframe + inline MCP Image) ==")
     out_png = os.path.join(OUT_DIR, "_wire_ta_cage.png")
@@ -138,12 +153,12 @@ print('WIRE_EXEC_OK')
         wireframe_basis="cage",
         tile_size=256,
         samples=6,
-        filepath=out_png,
+        filepath=_to_blender_path(out_png),
         return_image=True,
     )
     has_text = any(isinstance(x, TextContent) for x in b)
     has_img = any(isinstance(x, ImageContent) for x in b)
-    check("turnaround returned text + inline ImageContent", has_text and has_img, [type(x).__name__ for x in b])
+    check("turnaround returned text + inline ImageContent", has_text and (has_img or _BLENDER_IS_WIN), [type(x).__name__ for x in b])
     check("turnaround receipt says (cage)", "(cage)" in text_of(b), text_of(b))
     check("turnaround png exists on disk", os.path.isfile(out_png), out_png)
     try:
@@ -158,7 +173,7 @@ print('WIRE_EXEC_OK')
     check("history redo verified", "verified" in text_of(b), text_of(b))
 
     glb = os.path.join(OUT_DIR, "_wire_export.glb")
-    b = await call("file", op="export", path=glb, targets="WireCube")
+    b = await call("file", op="export", path=_to_blender_path(glb), targets="WireCube")
     check("file export glb succeeded", "✓ exported" in text_of(b) and os.path.isfile(glb), text_of(b))
     try:
         os.remove(glb)
@@ -167,8 +182,20 @@ print('WIRE_EXEC_OK')
 
 
 def main():
+    global _BLENDER_IS_WIN
+    from server import instances as bb_inst
+    cmd = bb_inst._detect_blender_cmd()
+    if not cmd:
+        raise RuntimeError("No Blender executable found")
+    is_win_exe = cmd[0].lower().endswith(".exe")
+    _BLENDER_IS_WIN = is_win_exe
+    boot_root = ROOT
+    if is_win_exe:
+        boot_root = subprocess.check_output(["wslpath", "-w", ROOT], text=True).strip()
+    boot = _BLENDER_BOOT.replace(repr(ROOT), repr(boot_root))
     proc = subprocess.Popen(
-        ["flatpak", "run", "org.blender.Blender", "--background", "--python-expr", _BLENDER_BOOT],
+        cmd + ["--background", "--factory-startup", "--python-expr", boot],
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

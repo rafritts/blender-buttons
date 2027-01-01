@@ -49,8 +49,95 @@ def _as_obj(obj_or_name):
     return obj_or_name
 
 
+class BBLodHelpers:
+    """Direct access to the multiresolution LOD engine (`bb.lod.*`) inside `exec`."""
+
+    def init(self, target="", levels=2, display_level=None, tags=None):
+        from . import lod
+        p = {"target": target.name if hasattr(target, "name") else target, "levels": levels}
+        if display_level is not None:
+            p["display_level"] = display_level
+        if tags is not None:
+            p["tags"] = tags
+        return lod.lod_init(p)
+
+    def create_box(self, name="LODMesh", size_mm=(84.0, 96.0, 26.0), nx=4, ny=3, nz=1, levels=2, tag="base", on_floor=False):
+        from . import lod
+        return lod.lod_create_box({
+            "name": name, "size_mm": list(size_mm), "nx": nx, "ny": ny, "nz": nz,
+            "levels": levels, "tag": tag, "on_floor": on_floor,
+        })
+
+    def branch(self, target="", faces="", **kwargs):
+        from . import lod
+        p = {"target": target.name if hasattr(target, "name") else target, "faces": faces}
+        p.update(kwargs)
+        return lod.lod_branch(p)
+
+    def from_skeleton(self, name="LODSkelMesh", nodes=(), levels=2, branch_smoothing=0.35):
+        from . import lod
+        return lod.lod_from_skeleton({
+            "name": name, "nodes": list(nodes), "levels": levels, "branch_smoothing": branch_smoothing,
+        })
+
+    def tag(self, target="", name="", faces="", level=0):
+        from . import lod
+        return lod.lod_tag({
+            "target": target.name if hasattr(target, "name") else target,
+            "name": name, "faces": faces, "level": level,
+        })
+
+    def set_level(self, target="", display_level=None, max_level=None):
+        from . import lod
+        p = {"target": target.name if hasattr(target, "name") else target}
+        if display_level is not None:
+            p["display_level"] = display_level
+        if max_level is not None:
+            p["max_level"] = max_level
+        return lod.lod_set_level(p)
+
+    def open(self, target="", level=0, **kwargs):
+        from . import lod
+        p = {"target": target.name if hasattr(target, "name") else target, "level": level}
+        p.update(kwargs)
+        return lod.lod_open(p)
+
+    def zoom(self, faces="", window_id="", **kwargs):
+        from . import lod
+        p = {"faces": faces, "window_id": window_id}
+        p.update(kwargs)
+        return lod.lod_zoom(p)
+
+    def up(self):
+        from . import lod
+        return lod.lod_up({})
+
+    def read(self, window_id=""):
+        from . import lod
+        return lod.lod_read({"window_id": window_id})
+
+    def edit(self, window_id="", **kwargs):
+        from . import lod
+        p = {"window_id": window_id}
+        p.update(kwargs)
+        return lod.lod_edit(p)
+
+    def status(self, target=""):
+        from . import lod
+        return lod.lod_status({"target": target.name if hasattr(target, "name") else target})
+
+    def view(self, window_id="", **kwargs):
+        from . import inspect_render
+        p = {"window_id": window_id}
+        p.update(kwargs)
+        return inspect_render.lod_focus_sheet(p)
+
+
 class BBHelpers:
     """Ergonomic helpers injected as `bb` into every `exec` call."""
+
+    def __init__(self):
+        self.lod = BBLodHelpers()
 
     def bbox(self, obj_or_name):
         """World-space bbox as 6-tuple (xmin, ymin, zmin, xmax, ymax, zmax). Instance-aware."""

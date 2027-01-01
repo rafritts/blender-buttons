@@ -139,6 +139,14 @@ def _detect_blender_cmd(blender: str = ""):
         )
         if chk.returncode == 0:
             return ["flatpak", "run", _FLATPAK_ID]
+    # WSL2 fallback: check Windows Blender Foundation install directories (newest first)
+    win_root = "/mnt/c/Program Files/Blender Foundation"
+    if os.path.isdir(win_root):
+        cands = sorted(os.listdir(win_root), reverse=True)
+        for entry in cands:
+            exe = os.path.join(win_root, entry, "blender.exe")
+            if os.path.isfile(exe):
+                return [exe]
     return None
 
 

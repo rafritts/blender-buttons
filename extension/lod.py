@@ -1,0 +1,2001 @@
+"""Multiresolution LOD + Local-Frame Authoring Engine for Blender Buttons.
+
+Core representation:
+- A clean Level-0 base cage (all-quads preferred; arbitrary polygons become all-quads
+  at Level >= 1) stored persistently on the mesh datablock (`bb_lod_v1`).
+- Exact Catmull-Clark subdivision hierarchy (L0 -> L1 -> ... -> Lmax) where every
+  finer level stores sparse vertex offsets in the **local tangent frame**
+  (t1, t2, normal, scaled by local mean edge length) of its smooth subdivided parent.
+- Editing at ANY LOD level updates that level and propagates ("follows along")
+  cleanly through all finer levels with zero T-junctions and zero discarded detail.
+- Windowed local-frame reading and editing: zoom into any semantic region, seam
+  between regions, or explicit face patch (targeting ~15-60 verts per window) in a
+  deterministic, metric-unit (mm) local coordinate frame (origin, +X, +Y, +Z).
+"""
+
+import json
+import math
+
+import bmesh
+import bpy
+import mathutils
+import numpy as np
+from mathutils import Vector
+
+_LOD_PROP_KEY = "bb_lod_v1"
+
+# Active window stack (server-side attention per session)
+_WINDOWS = {}       # wid -> window dict
+_STACK = []         # [wid, ...]
+_WIN_COUNTER = [0]
+
+# Compiled topology cache: key -> list of level topology dicts
+_TOPO_CACHE = {}
+
+_SOFT_VERT_WARN = 90
+
+
+def reset():
+    """Clear open LOD windows and topology cache (called on new_scene / load)."""
+    _WINDOWS.clear()
+    _STACK.clear()
+    _TOPO_CACHE.clear()
+
+
+# ── Exact Catmull-Clark Multiresolution Math (pure numpy) ────────────────────
+
+def _topo_key(f0, max_level):
+    return (tuple(tuple(f) for f in f0), int(max_level))
+
+
+def _compile_level_topo(n_v, faces, prev_root_faces):
+    """Compile one exact Catmull-Clark subdivision step from (n_v, faces).
+
+    Returns a dict containing precomputed numpy index arrays for fast evaluation
+    of smooth subdivided vertices, child quad faces, parent/root ancestry, and
+    deterministic tangent-frame reference neighbors.
+    """
+    n_f = len(faces)
+    edge_to_idx = {}
+    edge_verts = []     # [(a, b), ...] with a < b
+    edge_faces = []     # [[fi, ...], ...]
+
+    for fi, f in enumerate(faces):
+        m = len(f)
+        for c in range(m):
+            a = int(f[c])
+            b = int(f[(c + 1) % m])
+            ek = (a, b) if a < b else (b, a)
+            ei = edge_to_idx.get(ek)
+            if ei is None:
+                ei = len(edge_verts)
+                edge_to_idx[ek] = ei
+                edge_verts.append(ek)
+                edge_faces.append([fi])
+            else:
+                edge_faces[ei].append(fi)
+
+    n_e = len(edge_verts)
+    total_v = n_v + n_e + n_f
+
+    # Build child quad faces + ancestry
+    child_faces = []
+    parent_faces = []
+    root_faces = []
+    for fi, f in enumerate(faces):
+        m = len(f)
+        fp_idx = n_v + n_e + fi
+        rf = prev_root_faces[fi]
+        for c in range(m):
+            vc = int(f[c])
+            vn = int(f[(c + 1) % m])
+            vp = int(f[(c - 1) % m])
+            ek_n = (vc, vn) if vc < vn else (vn, vc)
+            ek_p = (vp, vc) if vp < vc else (vc, vp)
+            en_idx = n_v + edge_to_idx[ek_n]
+            ep_idx = n_v + edge_to_idx[ek_p]
+            child_faces.append((vc, en_idx, fp_idx, ep_idx))
+            parent_faces.append(fi)
+            root_faces.append(rf)
+
+    # Edge classification for vectorized EP computation
+    ev_arr = np.array(edge_verts, dtype=np.int32) if n_e else np.zeros((0, 2), dtype=np.int32)
+    int_e_idx = []
+    int_e_f0 = []
+    int_e_f1 = []
+    bnd_e_idx = []
+    for ei, flist in enumerate(edge_faces):
+        if len(flist) == 2:
+            int_e_idx.append(ei)
+            int_e_f0.append(flist[0])
+            int_e_f1.append(flist[1])
+        else:
+            bnd_e_idx.append(ei)
+
+    # Vertex update rules (interior Catmull-Clark vs boundary 1/8-6/8-1/8 vs crease)
+    v_inc_faces = [[] for _ in range(n_v)]
+    for fi, f in enumerate(faces):
+        for vi in f:
+            v_inc_faces[int(vi)].append(fi)
+
+    v_inc_edges = [[] for _ in range(n_v)]
+    v_bnd_nbrs = [[] for _ in range(n_v)]
+    for ei, (a, b) in enumerate(edge_verts):
+        v_inc_edges[a].append(ei)
+        v_inc_edges[b].append(ei)
+        if len(edge_faces[ei]) == 1:
+            v_bnd_nbrs[a].append(b)
+            v_bnd_nbrs[b].append(a)
+
+    # Precompute sparse linear weights for VP = sum(w_v * V) + sum(w_f * FP)
+    vp_v_dst = []
+    vp_v_src = []
+    vp_v_w = []
+    vp_f_dst = []
+    vp_f_src = []
+    vp_f_w = []
+
+    for vi in range(n_v):
+        bn = v_bnd_nbrs[vi]
+        if bn:
+            if len(bn) == 2:
+                vp_v_dst.extend((vi, vi, vi))
+                vp_v_src.extend((vi, bn[0], bn[1]))
+                vp_v_w.extend((0.75, 0.125, 0.125))
+            else:
+                vp_v_dst.append(vi)
+                vp_v_src.append(vi)
+                vp_v_w.append(1.0)
+        else:
+            flist = v_inc_faces[vi]
+            elist = v_inc_edges[vi]
+            nf = len(flist)
+            ne = len(elist)
+            if nf >= 3 and ne == nf:
+                n = float(nf)
+                # VP = (Q + 2*R + (n-3)*V)/n
+                # Q = (1/n) * sum(FP[f]) -> weight 1/n^2 on each FP[f]
+                # 2*R = (2/n) * sum((V[i] + V[nb])/2) = (1/n)*(n*V[i] + sum(V[nb]))
+                # Total weight on V[i] = ((n-3) + 1) / n = (n - 2) / n
+                # Weight on each neighbor V[nb] = 1 / n^2
+                inv_n2 = 1.0 / (n * n)
+                vp_v_dst.append(vi)
+                vp_v_src.append(vi)
+                vp_v_w.append((n - 2.0) / n)
+                for ei in elist:
+                    a, b = edge_verts[ei]
+                    nb = b if a == vi else a
+                    vp_v_dst.append(vi)
+                    vp_v_src.append(nb)
+                    vp_v_w.append(inv_n2)
+                for fi in flist:
+                    vp_f_dst.append(vi)
+                    vp_f_src.append(fi)
+                    vp_f_w.append(inv_n2)
+            else:
+                # Non-manifold / valence < 3 fallback: stay anchored
+                vp_v_dst.append(vi)
+                vp_v_src.append(vi)
+                vp_v_w.append(1.0)
+
+    # All-quad check on input faces for fast FP evaluation
+    all_quads_in = all(len(f) == 4 for f in faces)
+    faces_in_arr = np.array(faces, dtype=np.int32) if (all_quads_in and n_f) else None
+    child_faces_arr = np.array(child_faces, dtype=np.int32) if child_faces else np.zeros((0, 4), dtype=np.int32)
+
+    # Child-level unique edges & deterministic tangent ref neighbor
+    c_ref_nbr, c_edges_arr = _build_frame_topology(total_v, child_faces)
+
+    return {
+        "n_v_in": n_v,
+        "n_f_in": n_f,
+        "n_e_in": n_e,
+        "n_v": total_v,
+        "faces_in": faces,
+        "faces_in_arr": faces_in_arr,
+        "ev_arr": ev_arr,
+        "int_e_idx": np.array(int_e_idx, dtype=np.int32),
+        "int_e_f0": np.array(int_e_f0, dtype=np.int32),
+        "int_e_f1": np.array(int_e_f1, dtype=np.int32),
+        "bnd_e_idx": np.array(bnd_e_idx, dtype=np.int32),
+        "vp_v_dst": np.array(vp_v_dst, dtype=np.int32),
+        "vp_v_src": np.array(vp_v_src, dtype=np.int32),
+        "vp_v_w": np.array(vp_v_w, dtype=np.float64),
+        "vp_f_dst": np.array(vp_f_dst, dtype=np.int32),
+        "vp_f_src": np.array(vp_f_src, dtype=np.int32),
+        "vp_f_w": np.array(vp_f_w, dtype=np.float64),
+        "faces": child_faces,
+        "faces_arr": child_faces_arr,
+        "parent_faces": parent_faces,
+        "root_faces": root_faces,
+        "ref_nbr": c_ref_nbr,
+        "edges_arr": c_edges_arr,
+    }
+
+
+def _build_frame_topology(n_v, faces):
+    """Build deterministic first-neighbor index per vertex + unique undirected edge array."""
+    ref_nbr = np.full(n_v, -1, dtype=np.int32)
+    edge_set = {}
+    edges = []
+    for f in faces:
+        m = len(f)
+        for c in range(m):
+            a = int(f[c])
+            b = int(f[(c + 1) % m])
+            if ref_nbr[a] == -1:
+                ref_nbr[a] = b
+            ek = (a, b) if a < b else (b, a)
+            if ek not in edge_set:
+                edge_set[ek] = len(edges)
+                edges.append(ek)
+    # Any isolated vertex points to itself safely
+    for i in range(n_v):
+        if ref_nbr[i] == -1:
+            ref_nbr[i] = i
+    edges_arr = np.array(edges, dtype=np.int32) if edges else np.zeros((0, 2), dtype=np.int32)
+    return ref_nbr, edges_arr
+
+
+def _get_pyramid_topo(n_v0, f0, max_level):
+    """Get or compile cached Catmull-Clark topology hierarchy [L0, L1, ..., Lmax]."""
+    key = (int(n_v0), _topo_key(f0, max_level))
+    cached = _TOPO_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    l0_faces = [tuple(int(x) for x in f) for f in f0]
+    ref0, edges0 = _build_frame_topology(n_v0, l0_faces)
+    all_q0 = all(len(f) == 4 for f in l0_faces)
+    levels = [{
+        "n_v": n_v0,
+        "faces": l0_faces,
+        "faces_arr": np.array(l0_faces, dtype=np.int32) if (all_q0 and l0_faces) else None,
+        "parent_faces": list(range(len(l0_faces))),
+        "root_faces": list(range(len(l0_faces))),
+        "ref_nbr": ref0,
+        "edges_arr": edges0,
+    }]
+
+    cur_nv = n_v0
+    cur_faces = l0_faces
+    cur_roots = list(range(len(l0_faces)))
+    for _lvl in range(1, max_level + 1):
+        step = _compile_level_topo(cur_nv, cur_faces, cur_roots)
+        levels.append(step)
+        cur_nv = step["n_v"]
+        cur_faces = step["faces"]
+        cur_roots = step["root_faces"]
+
+    # Keep cache bounded
+    if len(_TOPO_CACHE) > 24:
+        _TOPO_CACHE.clear()
+    _TOPO_CACHE[key] = levels
+    return levels
+
+
+def _subdivide_positions(V_prev, step):
+    """Compute smooth Catmull-Clark positions V_hat at level k from V_{k-1}."""
+    n_v = step["n_v_in"]
+    n_e = step["n_e_in"]
+    n_f = step["n_f_in"]
+
+    # Face points
+    if step["faces_in_arr"] is not None:
+        FP = V_prev[step["faces_in_arr"]].mean(axis=1)
+    else:
+        FP = np.empty((n_f, 3), dtype=np.float64)
+        for fi, f in enumerate(step["faces_in"]):
+            FP[fi] = V_prev[list(f)].mean(axis=0)
+
+    # Edge points
+    EP = np.empty((n_e, 3), dtype=np.float64)
+    ev = step["ev_arr"]
+    ie = step["int_e_idx"]
+    if len(ie):
+        EP[ie] = 0.25 * (
+            V_prev[ev[ie, 0]] + V_prev[ev[ie, 1]]
+            + FP[step["int_e_f0"]] + FP[step["int_e_f1"]]
+        )
+    be = step["bnd_e_idx"]
+    if len(be):
+        EP[be] = 0.5 * (V_prev[ev[be, 0]] + V_prev[ev[be, 1]])
+
+    # Updated original vertices
+    VP = np.zeros((n_v, 3), dtype=np.float64)
+    if len(step["vp_v_dst"]):
+        np.add.at(VP, step["vp_v_dst"], step["vp_v_w"][:, None] * V_prev[step["vp_v_src"]])
+    if len(step["vp_f_dst"]):
+        np.add.at(VP, step["vp_f_dst"], step["vp_f_w"][:, None] * FP[step["vp_f_src"]])
+
+    return np.vstack((VP, EP, FP))
+
+
+def _compute_vertex_normals(V, faces, faces_arr=None):
+    """Area-weighted unit outward vertex normals."""
+    n_v = len(V)
+    acc = np.zeros((n_v, 3), dtype=np.float64)
+    if faces_arr is not None and len(faces_arr):
+        # Diagonal cross product of quad (v0,v1,v2,v3): (v2-v0) x (v3-v1) = 2*area*normal
+        fn = np.cross(V[faces_arr[:, 2]] - V[faces_arr[:, 0]], V[faces_arr[:, 3]] - V[faces_arr[:, 1]])
+        for c in range(4):
+            np.add.at(acc, faces_arr[:, c], fn)
+    else:
+        for f in faces:
+            m = len(f)
+            if m < 3:
+                continue
+            v0 = V[f[0]]
+            fn = np.zeros(3, dtype=np.float64)
+            for c in range(1, m - 1):
+                fn += np.cross(V[f[c]] - v0, V[f[c + 1]] - v0)
+            for vi in f:
+                acc[vi] += fn
+
+    norms = np.linalg.norm(acc, axis=1, keepdims=True)
+    bad = norms[:, 0] < 1e-12
+    norms = np.where(norms < 1e-12, 1.0, norms)
+    N = acc / norms
+    if np.any(bad):
+        N[bad] = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    return N
+
+
+def _compute_tangent_frames(V, topo):
+    """Compute per-vertex orthonormal tangent frames (T1, T2, N, scale) on V.
+
+    Right-handed: cross(T1, T2) == N.
+    scale[i] = mean incident edge length at vertex i (clamped >= 1e-5 m).
+    """
+    n_v = len(V)
+    N = _compute_vertex_normals(V, topo["faces"], topo.get("faces_arr"))
+    ref_nbr = topo["ref_nbr"]
+    e_ref = V[ref_nbr] - V
+    proj = np.sum(e_ref * N, axis=1, keepdims=True)
+    T1 = e_ref - proj * N
+    t1_len = np.linalg.norm(T1, axis=1, keepdims=True)
+
+    # Deterministic orthogonal fallback for degenerate tangents
+    bad = t1_len[:, 0] < 1e-9
+    if np.any(bad):
+        nb = N[bad]
+        alt = np.where(np.abs(nb[:, 0:1]) < 0.9, np.array([[1.0, 0.0, 0.0]]), np.array([[0.0, 1.0, 0.0]]))
+        fb = np.cross(nb, alt)
+        fb_len = np.linalg.norm(fb, axis=1, keepdims=True)
+        fb = fb / np.where(fb_len < 1e-12, 1.0, fb_len)
+        T1[bad] = fb
+        t1_len[bad] = 1.0
+    T1 = T1 / np.where(t1_len < 1e-12, 1.0, t1_len)
+    T2 = np.cross(N, T1)
+
+    # Mean incident edge length per vertex
+    edges = topo["edges_arr"]
+    sum_l = np.zeros(n_v, dtype=np.float64)
+    deg = np.zeros(n_v, dtype=np.float64)
+    if len(edges):
+        el = np.linalg.norm(V[edges[:, 1]] - V[edges[:, 0]], axis=1)
+        np.add.at(sum_l, edges[:, 0], el)
+        np.add.at(sum_l, edges[:, 1], el)
+        np.add.at(deg, edges[:, 0], 1.0)
+        np.add.at(deg, edges[:, 1], 1.0)
+    scale = np.where(deg > 0.0, sum_l / np.maximum(deg, 1.0), 0.01)
+    scale = np.maximum(scale, 1e-5)
+    return T1, T2, N, scale
+
+
+def _evaluate_pyramid(data):
+    """Evaluate all LOD levels [0..max_level].
+
+    Returns dict:
+      topo: list of topology dicts per level
+      V_base: list of smooth parent-subdivided positions (None at L0)
+      V: list of final positions (with tangent-space deltas applied) per level
+      frames: list of (T1, T2, N, scale) on V_base (None at L0)
+    """
+    v0 = np.array(data["v0"], dtype=np.float64)
+    f0 = data["f0"]
+    max_level = int(data["max_level"])
+    deltas = data.get("deltas") or {}
+
+    topos = _get_pyramid_topo(len(v0), f0, max_level)
+    V_base = [None]
+    V_list = [v0]
+    frames = [None]
+
+    for lvl in range(1, max_level + 1):
+        step = topos[lvl]
+        v_hat = _subdivide_positions(V_list[lvl - 1], step)
+        T1, T2, N, scale = _compute_tangent_frames(v_hat, step)
+        v_cur = v_hat.copy()
+
+        lvl_deltas = deltas.get(str(lvl))
+        if lvl_deltas:
+            n_cur = len(v_cur)
+            for k_str, d_vec in lvl_deltas.items():
+                vi = int(k_str)
+                if 0 <= vi < n_cur:
+                    du, dv, dn = float(d_vec[0]), float(d_vec[1]), float(d_vec[2])
+                    s = scale[vi]
+                    v_cur[vi] = v_hat[vi] + s * (du * T1[vi] + dv * T2[vi] + dn * N[vi])
+
+        V_base.append(v_hat)
+        V_list.append(v_cur)
+        frames.append((T1, T2, N, scale))
+
+    return {"topo": topos, "V_base": V_base, "V": V_list, "frames": frames}
+
+
+# ── Persistence & Blender Mesh Sync ──────────────────────────────────────────
+
+def _load_lod(obj):
+    if obj is None or obj.type != 'MESH' or obj.data is None:
+        return None
+    raw = obj.data.get(_LOD_PROP_KEY)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except Exception:
+        return None
+
+
+def _save_lod(obj, data):
+    obj.data[_LOD_PROP_KEY] = json.dumps(data, separators=(",", ":"))
+
+
+def _sync_blender_mesh(obj, data, eval_res=None):
+    """Write the active display_level geometry directly onto obj.data (all smooth quads)."""
+    if eval_res is None:
+        eval_res = _evaluate_pyramid(data)
+    lvl = max(0, min(int(data.get("display_level", data["max_level"])), int(data["max_level"])))
+    V = eval_res["V"][lvl]
+    faces = eval_res["topo"][lvl]["faces"]
+
+    me = obj.data
+    # Preserve materials and custom property
+    mats = list(me.materials)
+    saved_prop = json.dumps(data, separators=(",", ":"))
+
+    bm = bmesh.new()
+    bverts = [bm.verts.new((float(p[0]), float(p[1]), float(p[2]))) for p in V]
+    for f in faces:
+        try:
+            bm.faces.new([bverts[i] for i in f])
+        except ValueError:
+            pass
+    bm.normal_update()
+    bm.to_mesh(me)
+    bm.free()
+
+    for p in me.polygons:
+        p.use_smooth = True
+    me.materials.clear()
+    for m in mats:
+        me.materials.append(m)
+    me[_LOD_PROP_KEY] = saved_prop
+    me.update()
+    try:
+        bpy.context.view_layer.update()
+    except Exception:
+        pass
+    return eval_res
+
+
+def _resolve_obj(target):
+    if target:
+        obj = bpy.data.objects.get(target)
+        if obj is None:
+            return None, f"Object '{target}' not found"
+        if obj.type != 'MESH':
+            return None, f"Object '{target}' is {obj.type}, expected MESH"
+        return obj, None
+    obj = getattr(bpy.context, "active_object", None)
+    if obj is None or obj.type != 'MESH':
+        meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+        if len(meshes) == 1:
+            return meshes[0], None
+        return None, "Specify `target` mesh object"
+    return obj, None
+
+
+# ── Region Tags & Face Selection Helpers ─────────────────────────────────────
+
+def _faces_for_tag(data, topos, level, region_name):
+    """Resolve a semantic region tag at `level` (inherits from coarser levels)."""
+    name = region_name.strip()
+    tags_by_lvl = data.get("tags") or {}
+
+    # Exact level tag first
+    lvl_map = tags_by_lvl.get(str(level)) or {}
+    if name in lvl_map:
+        n_f = len(topos[level]["faces"])
+        return sorted({int(fi) for fi in lvl_map[name] if 0 <= int(fi) < n_f})
+
+    # Inherit from coarser level (start from closest coarser level down to 0)
+    for src_lvl in range(level - 1, -1, -1):
+        smap = tags_by_lvl.get(str(src_lvl)) or {}
+        if name not in smap:
+            continue
+        cur_set = {int(fi) for fi in smap[name]}
+        for step_lvl in range(src_lvl + 1, level + 1):
+            pf = topos[step_lvl]["parent_faces"]
+            cur_set = {cfi for cfi, pfi in enumerate(pf) if pfi in cur_set}
+        return sorted(cur_set)
+    return None
+
+
+def _all_tag_names(data):
+    out = {}
+    for lvl_s, mp in (data.get("tags") or {}).items():
+        for name, fs in mp.items():
+            out.setdefault(name, []).append((int(lvl_s), len(fs)))
+    return out
+
+
+def _face_adjacency(faces):
+    """Return face_neighbors[fi] = set of faces sharing at least one edge (and vert-adjacent)."""
+    edge_to_f = {}
+    vert_to_f = {}
+    for fi, f in enumerate(faces):
+        m = len(f)
+        for c in range(m):
+            a, b = int(f[c]), int(f[(c + 1) % m])
+            vert_to_f.setdefault(a, set()).add(fi)
+            ek = (a, b) if a < b else (b, a)
+            edge_to_f.setdefault(ek, []).append(fi)
+    f_edge_adj = [set() for _ in range(len(faces))]
+    for flist in edge_to_f.values():
+        if len(flist) >= 2:
+            for i in range(len(flist)):
+                for j in range(i + 1, len(flist)):
+                    f_edge_adj[flist[i]].add(flist[j])
+                    f_edge_adj[flist[j]].add(flist[i])
+    return f_edge_adj, vert_to_f
+
+
+def _expand_faces(faces, seed_set, rings=1):
+    if rings <= 0 or not seed_set:
+        return set(seed_set)
+    f_adj, vert_to_f = _face_adjacency(faces)
+    cur = set(seed_set)
+    for _ in range(int(rings)):
+        nxt = set(cur)
+        for fi in cur:
+            for vi in faces[fi]:
+                nxt |= vert_to_f.get(int(vi), set())
+        cur = nxt
+    return cur
+
+
+def _seam_faces(data, topos, level, reg_a, reg_b, expand=1):
+    """Find faces straddling the boundary between two semantic regions (+ expand rings)."""
+    fa = _faces_for_tag(data, topos, level, reg_a)
+    fb = _faces_for_tag(data, topos, level, reg_b)
+    if fa is None:
+        return None, f"Unknown region tag '{reg_a}'"
+    if fb is None:
+        return None, f"Unknown region tag '{reg_b}'"
+    set_a, set_b = set(fa), set(fb)
+    faces = topos[level]["faces"]
+    verts_a = {int(v) for fi in set_a for v in faces[fi]}
+    verts_b = {int(v) for fi in set_b for v in faces[fi]}
+    shared_verts = verts_a & verts_b
+    if not shared_verts:
+        return None, f"Regions '{reg_a}' and '{reg_b}' do not share a boundary at L{level}"
+
+    seed = set()
+    for fi in (set_a | set_b):
+        if any(int(v) in shared_verts for v in faces[fi]):
+            seed.add(fi)
+    if expand > 0:
+        # Grow within union of both regions + 1 ring if needed
+        grown = _expand_faces(faces, seed, rings=int(expand))
+        # Prefer faces within the two regions if enough exist
+        in_pair = grown & (set_a | set_b)
+        seed = in_pair if len(in_pair) >= 4 else grown
+    return sorted(seed), None
+
+
+def _parse_int_list(val):
+    if val is None or val == "":
+        return []
+    if isinstance(val, (list, tuple)):
+        return [int(x) for x in val]
+    out = []
+    for tok in str(val).replace(";", ",").split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        if "-" in tok and not tok.startswith("-"):
+            a, b = tok.split("-", 1)
+            out.extend(range(int(a.strip()), int(b.strip()) + 1))
+        else:
+            out.append(int(tok))
+    return out
+
+
+# ── Local Coordinate Frame Derivation (Deterministic, Metric mm) ─────────────
+
+def _axis_word(vec):
+    """Human/LLM-readable description of a unit vector in object space."""
+    axes = ("X", "Y", "Z")
+    order = sorted(range(3), key=lambda i: -abs(float(vec[i])))
+    a = order[0]
+    va = float(vec[a])
+    s = f"{'+' if va >= 0 else '-'}{axes[a]}"
+    if abs(va) >= 0.94:
+        return s
+    b = order[1]
+    vb = float(vec[b])
+    if abs(vb) >= 0.18:
+        s += f"({'+' if vb >= 0 else '-'}{abs(vb):.2f}{axes[b]})"
+    return s
+
+
+def _compute_window_frame(V, faces, win_faces, border_verts, win_verts, frame_mode="auto"):
+    """Compute a deterministic right-handed orthonormal local frame (O, X, Y, Z).
+
+    All positions stay in object-space meters; caller converts to mm (*1000).
+    """
+    n_total = len(faces)
+    if frame_mode == "object" or len(win_faces) >= n_total:
+        return {
+            "kind": "object",
+            "origin": np.array([0.0, 0.0, 0.0], dtype=np.float64),
+            "X": np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            "Y": np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            "Z": np.array([0.0, 0.0, 1.0], dtype=np.float64),
+        }
+
+    # Area-weighted centroid and average normal of the patch
+    avg_n = np.zeros(3, dtype=np.float64)
+    cent_acc = np.zeros(3, dtype=np.float64)
+    total_area = 0.0
+    for fi in win_faces:
+        f = faces[fi]
+        pts = V[list(f)]
+        fc = pts.mean(axis=0)
+        fn = np.zeros(3, dtype=np.float64)
+        for c in range(1, len(f) - 1):
+            fn += np.cross(pts[c] - pts[0], pts[c + 1] - pts[0])
+        area = 0.5 * float(np.linalg.norm(fn))
+        avg_n += 0.5 * fn
+        cent_acc += fc * max(area, 1e-12)
+        total_area += max(area, 1e-12)
+
+    patch_center = cent_acc / max(total_area, 1e-12)
+    n_len = float(np.linalg.norm(avg_n))
+    coherence = n_len / max(total_area, 1e-12)
+
+    # Check if this patch is an elongated protrusion (e.g. a finger/thumb/limb)
+    is_protrusion = False
+    border_center = None
+    tip_vec = None
+    if len(border_verts) >= 3:
+        bpts = V[sorted(border_verts)]
+        border_center = bpts.mean(axis=0)
+        b_rad = float(np.mean(np.linalg.norm(bpts - border_center, axis=1)))
+        tip_vec = patch_center - border_center
+        tip_len = float(np.linalg.norm(tip_vec))
+        if tip_len > max(1e-5, 0.45 * b_rad) and (coherence < 0.55 or tip_len > 0.9 * b_rad):
+            is_protrusion = True
+
+    if is_protrusion:
+        origin = border_center
+        Y = tip_vec / float(np.linalg.norm(tip_vec))
+        # Dorsal / outward Z reference: prefer coherent normal perpendicular to Y, else object +Z
+        if coherence > 0.25:
+            z_cand = avg_n / n_len
+            z_cand = z_cand - float(np.dot(z_cand, Y)) * Y
+            if float(np.linalg.norm(z_cand)) < 0.2:
+                z_cand = None
+        else:
+            z_cand = None
+
+        if z_cand is None:
+            ref = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            if abs(float(np.dot(ref, Y))) > 0.92:
+                ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            z_cand = ref - float(np.dot(ref, Y)) * Y
+        Z = z_cand / max(float(np.linalg.norm(z_cand)), 1e-12)
+        X = np.cross(Y, Z)
+        X = X / max(float(np.linalg.norm(X)), 1e-12)
+        Z = np.cross(X, Y)
+        Z = Z / max(float(np.linalg.norm(Z)), 1e-12)
+        return {"kind": "auto-protrusion", "origin": origin, "X": X, "Y": Y, "Z": Z}
+
+    # Surface-patch frame: +Z = outward surface normal, +Y = principal tangent axis
+    origin = patch_center
+    if n_len > 1e-12:
+        Z = avg_n / n_len
+    else:
+        Z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+    pts = V[win_verts] - origin
+    pts_t = pts - np.outer(pts @ Z, Z)
+    cov = pts_t.T @ pts_t
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    y_cand = eigvecs[:, -1]
+    y_cand = y_cand - float(np.dot(y_cand, Z)) * Z
+    if float(np.linalg.norm(y_cand)) < 1e-9:
+        ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        if abs(float(np.dot(ref, Z))) > 0.92:
+            ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        y_cand = ref - float(np.dot(ref, Z)) * Z
+    Y = y_cand / max(float(np.linalg.norm(y_cand)), 1e-12)
+
+    # Deterministic sign stabilization for Y (prefer +Y, then +Z, then +X)
+    for ref in (
+        np.array([0.0, 1.0, 0.0]),
+        np.array([0.0, 0.0, 1.0]),
+        np.array([1.0, 0.0, 0.0]),
+    ):
+        d = float(np.dot(Y, ref))
+        if abs(d) > 0.15:
+            if d < 0:
+                Y = -Y
+            break
+
+    X = np.cross(Y, Z)
+    X = X / max(float(np.linalg.norm(X)), 1e-12)
+    Y = np.cross(Z, X)
+    Y = Y / max(float(np.linalg.norm(Y)), 1e-12)
+    return {"kind": "auto-patch", "origin": origin, "X": X, "Y": Y, "Z": Z}
+
+
+def _to_local_mm(pts_obj, frame):
+    rel = pts_obj - frame["origin"]
+    basis = np.vstack((frame["X"], frame["Y"], frame["Z"]))  # (3, 3) rows = X, Y, Z
+    return (rel @ basis.T) * 1000.0
+
+
+def _vec_to_local(vecs_obj, frame):
+    basis = np.vstack((frame["X"], frame["Y"], frame["Z"]))
+    return vecs_obj @ basis.T
+
+
+def _from_local_mm(pts_mm, frame):
+    basis = np.vstack((frame["X"], frame["Y"], frame["Z"]))
+    return frame["origin"] + (pts_mm / 1000.0) @ basis
+
+
+def _bfs_ring_depths(faces, win_faces, win_verts, border_verts):
+    """Compute BFS ring depth from border_verts (0 = border, 1 = next ring, ...)."""
+    adj = {vi: set() for vi in win_verts}
+    for fi in win_faces:
+        f = faces[fi]
+        m = len(f)
+        for c in range(m):
+            a, b = int(f[c]), int(f[(c + 1) % m])
+            if a in adj and b in adj:
+                adj[a].add(b)
+                adj[b].add(a)
+
+    if not border_verts:
+        return {vi: 0 for vi in win_verts}
+
+    depths = {}
+    frontier = set(border_verts)
+    d = 0
+    while frontier:
+        for vi in frontier:
+            depths[vi] = d
+        nxt = set()
+        for vi in frontier:
+            for nb in adj.get(vi, ()):
+                if nb not in depths:
+                    nxt.add(nb)
+        frontier = nxt
+        d += 1
+    for vi in win_verts:
+        depths.setdefault(vi, d)
+    return depths
+
+
+# ── Public Tool Operations ───────────────────────────────────────────────────
+
+def lod_init(params):
+    """Promote an existing mesh object into a persistent Catmull-Clark Multires LOD stack."""
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+
+    levels = max(0, min(5, int(params.get("levels", 2))))
+    display_level = params.get("display_level")
+    display_level = levels if display_level is None else max(0, min(levels, int(display_level)))
+
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    if len(bm.verts) == 0 or len(bm.faces) == 0:
+        bm.free()
+        return {"error": f"Object '{obj.name}' has no geometry"}
+
+    v0 = [[round(float(v.co.x), 6), round(float(v.co.y), 6), round(float(v.co.z), 6)] for v in bm.verts]
+    f0 = [[int(v.index) for v in f.verts] for f in bm.faces]
+
+    # Optionally import existing vertex groups as L0 face tags (faces where all verts belong to group)
+    tags_l0 = {}
+    try:
+        deform = bm.verts.layers.deform.active
+    except Exception:
+        deform = None
+    if deform is not None and obj.vertex_groups:
+        vgroups = {vg.index: vg.name for vg in obj.vertex_groups}
+        for gi, gname in vgroups.items():
+            fids = [
+                f.index for f in bm.faces
+                if all(gi in v[deform] and v[deform][gi] > 0.5 for v in f.verts)
+            ]
+            if fids:
+                tags_l0[gname] = fids
+    bm.free()
+
+    # Optional explicit tags passed in params
+    if isinstance(params.get("tags"), dict):
+        for k, v in params["tags"].items():
+            tags_l0[str(k)] = _parse_int_list(v)
+
+    data = {
+        "v0": v0,
+        "f0": f0,
+        "max_level": levels,
+        "display_level": display_level,
+        "deltas": {},
+        "tags": {"0": tags_l0} if tags_l0 else {},
+    }
+    eval_res = _sync_blender_mesh(obj, data)
+    level_stats = [
+        {"level": i, "verts": len(eval_res["V"][i]), "faces": len(eval_res["topo"][i]["faces"])}
+        for i in range(levels + 1)
+    ]
+    return {
+        "success": True,
+        "object": obj.name,
+        "max_level": levels,
+        "display_level": display_level,
+        "levels": level_stats,
+        "tags": sorted(tags_l0.keys()),
+        "status_focus": obj.name,
+    }
+
+
+def lod_create_box(params):
+    """Create a clean subdivided all-quad box cage directly as an LOD pyramid.
+
+    Great for bootstrapping organic forms (e.g. 4x3x1 palm slab for a hand).
+    size_mm = [width_X, length_Y, thickness_Z] in millimeters.
+    """
+    name = (params.get("name") or "LODMesh").strip()
+    size_mm = params.get("size_mm") or [84.0, 96.0, 26.0]
+    if len(size_mm) != 3:
+        return {"error": "size_mm must be [width_x, length_y, thickness_z] in mm"}
+    sx, sy, sz = (float(size_mm[0]) / 1000.0, float(size_mm[1]) / 1000.0, float(size_mm[2]) / 1000.0)
+    nx = max(1, int(params.get("nx", 4)))
+    ny = max(1, int(params.get("ny", 3)))
+    nz = max(1, int(params.get("nz", 1)))
+    levels = max(0, min(5, int(params.get("levels", 2))))
+    tag = (params.get("tag") or "base").strip()
+    z_floor = bool(params.get("on_floor", False))
+
+    # Build clean grid-box surface (only boundary grid points!)
+    grid_vid = {}
+    verts = []
+
+    def get_v(ix, iy, iz):
+        key = (ix, iy, iz)
+        vi = grid_vid.get(key)
+        if vi is None:
+            x = -0.5 * sx + (ix / nx) * sx
+            y = -0.5 * sy + (iy / ny) * sy
+            z = (iz / nz) * sz if z_floor else (-0.5 * sz + (iz / nz) * sz)
+            vi = len(verts)
+            grid_vid[key] = vi
+            verts.append([round(x, 6), round(y, 6), round(z, 6)])
+        return vi
+
+    faces = []
+    face_sides = {"front": [], "back": [], "left": [], "right": [], "top": [], "bottom": []}
+
+    # Top (+Z): normal +Z -> CCW looking from +Z: (ix, iy) -> (ix+1, iy) -> (ix+1, iy+1) -> (ix, iy+1)
+    for iy in range(ny):
+        for ix in range(nx):
+            fi = len(faces)
+            faces.append([get_v(ix, iy, nz), get_v(ix + 1, iy, nz), get_v(ix + 1, iy + 1, nz), get_v(ix, iy + 1, nz)])
+            face_sides["top"].append(fi)
+    # Bottom (-Z): normal -Z
+    for iy in range(ny):
+        for ix in range(nx):
+            fi = len(faces)
+            faces.append([get_v(ix, iy, 0), get_v(ix, iy + 1, 0), get_v(ix + 1, iy + 1, 0), get_v(ix + 1, iy, 0)])
+            face_sides["bottom"].append(fi)
+    # Front (+Y): normal +Y -> CCW looking from +Y: (ix+1, ny, iz) -> (ix, ny, iz) -> (ix, ny, iz+1) -> (ix+1, ny, iz+1)
+    for iz in range(nz):
+        for ix in range(nx):
+            fi = len(faces)
+            faces.append([get_v(ix + 1, ny, iz), get_v(ix, ny, iz), get_v(ix, ny, iz + 1), get_v(ix + 1, ny, iz + 1)])
+            face_sides["front"].append(fi)
+    # Back (-Y): normal -Y -> CCW looking from -Y: (ix, 0, iz) -> (ix+1, 0, iz) -> (ix+1, 0, iz+1) -> (ix, 0, iz+1)
+    for iz in range(nz):
+        for ix in range(nx):
+            fi = len(faces)
+            faces.append([get_v(ix, 0, iz), get_v(ix + 1, 0, iz), get_v(ix + 1, 0, iz + 1), get_v(ix, 0, iz + 1)])
+            face_sides["back"].append(fi)
+    # Right (+X): normal +X -> CCW looking from +X: (nx, iy, iz) -> (nx, iy+1, iz) -> (nx, iy+1, iz+1) -> (nx, iy, iz+1)
+    for iz in range(nz):
+        for iy in range(ny):
+            fi = len(faces)
+            faces.append([get_v(nx, iy, iz), get_v(nx, iy + 1, iz), get_v(nx, iy + 1, iz + 1), get_v(nx, iy, iz + 1)])
+            face_sides["right"].append(fi)
+    # Left (-X): normal -X -> CCW looking from -X: (0, iy+1, iz) -> (0, iy, iz) -> (0, iy, iz+1) -> (0, iy+1, iz+1)
+    for iz in range(nz):
+        for iy in range(ny):
+            fi = len(faces)
+            faces.append([get_v(0, iy + 1, iz), get_v(0, iy, iz), get_v(0, iy, iz + 1), get_v(0, iy + 1, iz + 1)])
+            face_sides["left"].append(fi)
+
+    me = bpy.data.meshes.new(name)
+    obj = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+
+    tags_l0 = {tag: list(range(len(faces)))}
+    data = {
+        "v0": verts,
+        "f0": faces,
+        "max_level": levels,
+        "display_level": levels,
+        "deltas": {},
+        "tags": {"0": tags_l0},
+    }
+    eval_res = _sync_blender_mesh(obj, data)
+    level_stats = [
+        {"level": i, "verts": len(eval_res["V"][i]), "faces": len(eval_res["topo"][i]["faces"])}
+        for i in range(levels + 1)
+    ]
+    return {
+        "success": True,
+        "object": obj.name,
+        "size_mm": [round(float(x), 2) for x in size_mm],
+        "grid": [nx, ny, nz],
+        "levels": level_stats,
+        "side_faces": face_sides,
+        "status_focus": obj.name,
+    }
+
+
+def lod_branch(params):
+    """Topological branching at Level 0: optionally inset face(s) and extrude N segments
+    in the face's local frame (with per-segment length_mm, scale, tilt/yaw/pitch/roll),
+    auto-tagging all new faces into a semantic region.
+
+    This is how Level-0 branching topology (fingers, thumb, ears, limbs) is grown
+    cleanly as 100% quads without manual face-index wiring.
+    """
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack (call lod op=init first)"}
+
+    face_ids = _parse_int_list(params.get("faces"))
+    if not face_ids:
+        return {"error": "`faces` (L0 face indices to branch from) is required"}
+
+    inset_frac = float(params.get("inset", 0.0))
+    tag = (params.get("tag") or "").strip()
+    segments = params.get("segments")
+    if not segments:
+        length_mm = float(params.get("length_mm", 60.0))
+        steps = max(1, int(params.get("steps", 3)))
+        taper = float(params.get("taper", 0.78))
+        per_step_scale = taper ** (1.0 / steps)
+        segments = [{"length_mm": length_mm / steps, "scale": per_step_scale} for _ in range(steps)]
+
+    # Build bmesh from L0 cage
+    bm = bmesh.new()
+    bverts = [bm.verts.new((float(p[0]), float(p[1]), float(p[2]))) for p in data["v0"]]
+    for f in data["f0"]:
+        bm.faces.new([bverts[i] for i in f])
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bm.normal_update()
+
+    bad = [fi for fi in face_ids if fi < 0 or fi >= len(bm.faces)]
+    if bad:
+        bm.free()
+        return {"error": f"Invalid L0 face indices: {bad} (valid 0..{len(bm.faces)-1})"}
+
+    sel_faces = [bm.faces[fi] for fi in face_ids]
+    # Track original tags on faces using a custom int/id mapping via original face object identity
+    orig_tags_by_face = {}
+    for tname, flist in (data.get("tags", {}).get("0") or {}).items():
+        for fi in flist:
+            if 0 <= fi < len(bm.faces):
+                orig_tags_by_face.setdefault(bm.faces[fi], set()).add(tname)
+
+    branch_faces = set()
+
+    # Optional inset on the root face(s) to create clean webbing/collar ring
+    if inset_frac > 1e-4:
+        # Compute average edge size of selected faces to map fractional inset (0..0.48) to thickness
+        edge_lens = [e.calc_length() for f in sel_faces for e in f.edges]
+        avg_e = sum(edge_lens) / max(len(edge_lens), 1)
+        thick = max(1e-5, min(0.45, inset_frac) * avg_e * 0.5)
+        res_in = bmesh.ops.inset_region(
+            bm,
+            faces=sel_faces,
+            thickness=thick,
+            depth=0.0,
+            use_boundary=True,
+            use_even_offset=True,
+            use_relative_offset=False,
+            use_outset=False,
+        )
+        # Newly created rim faces stay with the parent region tags
+        for rf in res_in.get("faces", []):
+            # Inherit tag from first selected face
+            for t in orig_tags_by_face.get(sel_faces[0], ()):
+                orig_tags_by_face.setdefault(rf, set()).add(t)
+
+    # Compute initial branch local frame from sel_faces
+    avg_n = Vector((0.0, 0.0, 0.0))
+    for f in sel_faces:
+        avg_n += f.normal * f.calc_area()
+    if avg_n.length < 1e-10:
+        avg_n = Vector((0.0, 1.0, 0.0))
+    else:
+        avg_n.normalize()
+
+    # Build right-handed orthonormal frame: dir_y = branch growth axis, dir_z = up/dorsal, dir_x = lateral
+    dir_y = avg_n.copy()
+    ref_z = Vector((0.0, 0.0, 1.0))
+    if abs(dir_y.dot(ref_z)) > 0.92:
+        ref_z = Vector((0.0, 1.0, 0.0))
+    dir_z = (ref_z - ref_z.dot(dir_y) * dir_y).normalized()
+    dir_x = dir_y.cross(dir_z).normalized()
+    dir_z = dir_x.cross(dir_y).normalized()
+
+    prev_x, prev_y, prev_z = dir_x.copy(), dir_y.copy(), dir_z.copy()
+
+    # Optional initial root orientation (yaw around Z, pitch around X, roll around Y)
+    yaw0 = math.radians(float(params.get("yaw_deg", 0.0)))
+    pitch0 = math.radians(float(params.get("pitch_deg", 0.0)))
+    roll0 = math.radians(float(params.get("roll_deg", 0.0)))
+    if abs(yaw0) > 1e-6:
+        q = mathutils.Quaternion(dir_z, yaw0)
+        dir_y = (q @ dir_y).normalized()
+        dir_x = (q @ dir_x).normalized()
+    if abs(pitch0) > 1e-6:
+        q = mathutils.Quaternion(dir_x, pitch0)
+        dir_y = (q @ dir_y).normalized()
+        dir_z = (q @ dir_z).normalized()
+    if abs(roll0) > 1e-6:
+        q = mathutils.Quaternion(dir_y, roll0)
+        dir_x = (q @ dir_x).normalized()
+        dir_z = (q @ dir_z).normalized()
+
+    cur_cap = list(sel_faces)
+    # Remove root cap from old tags if a new branch tag is given (it becomes the tip of the branch)
+    if tag:
+        for f in cur_cap:
+            orig_tags_by_face.pop(f, None)
+            branch_faces.add(f)
+
+    for seg in segments:
+        seg_len = float(seg.get("length_mm", 20.0)) / 1000.0
+        scale = seg.get("scale", 1.0)
+        if isinstance(scale, (list, tuple)):
+            sx_s, sz_s = float(scale[0]), float(scale[1])
+        else:
+            sx_s = sz_s = float(scale)
+
+        syaw = math.radians(float(seg.get("yaw_deg", 0.0)))
+        spitch = math.radians(float(seg.get("pitch_deg", 0.0)))
+        sroll = math.radians(float(seg.get("roll_deg", 0.0)))
+        if abs(syaw) > 1e-6:
+            q = mathutils.Quaternion(dir_z, syaw)
+            dir_y = (q @ dir_y).normalized()
+            dir_x = (q @ dir_x).normalized()
+        if abs(spitch) > 1e-6:
+            q = mathutils.Quaternion(dir_x, spitch)
+            dir_y = (q @ dir_y).normalized()
+            dir_z = (q @ dir_z).normalized()
+        if abs(sroll) > 1e-6:
+            q = mathutils.Quaternion(dir_y, sroll)
+            dir_x = (q @ dir_x).normalized()
+            dir_z = (q @ dir_z).normalized()
+
+        # Extrude current cap faces cleanly (track before_faces so all new side quads are captured)
+        before_faces = set(bm.faces[:])
+        ext = bmesh.ops.extrude_face_region(bm, geom=cur_cap)
+        geom_new = ext["geom"]
+        new_verts = [g for g in geom_new if isinstance(g, bmesh.types.BMVert)]
+        ext_faces = [g for g in geom_new if isinstance(g, bmesh.types.BMFace)]
+        created_faces = [f for f in bm.faces if f not in before_faces]
+
+        nv_set = set(new_verts)
+        next_cap = [f for f in ext_faces if all(v in nv_set for v in f.verts)]
+        next_cap_set = set(next_cap)
+        side_faces = [f for f in created_faces if f not in next_cap_set]
+
+        old_to_del = [f for f in cur_cap if f.is_valid and f not in next_cap_set]
+        if old_to_del:
+            bmesh.ops.delete(bm, geom=old_to_del, context='FACES_ONLY')
+
+        # Decompose cap ring in previous frame and re-express rigidly in rotated+scaled new frame
+        cap_center = sum((v.co for v in new_verts), Vector((0.0, 0.0, 0.0))) / max(len(new_verts), 1)
+        shift_x = float(seg.get("shift_x_mm", 0.0)) / 1000.0
+        shift_z = float(seg.get("shift_z_mm", 0.0)) / 1000.0
+        target_center = cap_center + dir_y * seg_len + dir_x * shift_x + dir_z * shift_z
+
+        for v in new_verts:
+            rel = v.co - cap_center
+            rx = rel.dot(prev_x) * sx_s
+            ry = rel.dot(prev_y)
+            rz = rel.dot(prev_z) * sz_s
+            v.co = target_center + dir_x * rx + dir_y * ry + dir_z * rz
+
+        prev_x, prev_y, prev_z = dir_x.copy(), dir_y.copy(), dir_z.copy()
+        if tag:
+            for f in side_faces:
+                branch_faces.add(f)
+        cur_cap = next_cap
+
+    if tag:
+        for f in cur_cap:
+            if f.is_valid:
+                branch_faces.add(f)
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+
+    # Rebuild L0 cage + updated tags (topology changed, so finer-level deltas reset)
+    new_v0 = [[round(float(v.co.x), 6), round(float(v.co.y), 6), round(float(v.co.z), 6)] for v in bm.verts]
+    new_f0 = [[int(v.index) for v in f.verts] for f in bm.faces]
+    new_tags_l0 = {}
+    for fi, f in enumerate(bm.faces):
+        for t in orig_tags_by_face.get(f, ()):
+            new_tags_l0.setdefault(t, []).append(fi)
+        if tag and f in branch_faces:
+            new_tags_l0.setdefault(tag, []).append(fi)
+    # Deduplicate & sort
+    new_tags_l0 = {k: sorted(set(v)) for k, v in new_tags_l0.items() if v}
+    tip_fids = [f.index for f in cur_cap if f.is_valid]
+    bm.free()
+
+    data["v0"] = new_v0
+    data["f0"] = new_f0
+    data["deltas"] = {}
+    data["tags"] = {"0": new_tags_l0}
+    eval_res = _sync_blender_mesh(obj, data)
+    level_stats = [
+        {"level": i, "verts": len(eval_res["V"][i]), "faces": len(eval_res["topo"][i]["faces"])}
+        for i in range(int(data["max_level"]) + 1)
+    ]
+    return {
+        "success": True,
+        "object": obj.name,
+        "tag": tag or None,
+        "branch_faces_l0": len(new_tags_l0.get(tag, [])) if tag else None,
+        "tip_faces_l0": tip_fids,
+        "levels": level_stats,
+        "status_focus": obj.name,
+    }
+
+
+def lod_from_skeleton(params):
+    """Build a continuous all-quad LOD-0 base cage from a 1D branching skeleton graph
+    using Blender's native Skin modifier, and auto-tag L0 faces by nearest bone/branch.
+
+    nodes: list of {"id": str, "pos_mm": [x,y,z], "parent": str|None, "rx_mm": float, "rz_mm": float, "tag": str}
+    """
+    name = (params.get("name") or "LODSkelMesh").strip()
+    nodes = params.get("nodes") or []
+    if len(nodes) < 2:
+        return {"error": "`nodes` must contain at least 2 skeleton nodes"}
+    levels = max(0, min(5, int(params.get("levels", 2))))
+
+    id_to_idx = {}
+    bm = bmesh.new()
+    skin_layer = bm.verts.layers.skin.verify()
+    node_meta = []
+
+    for nd in nodes:
+        nid = str(nd["id"])
+        p_mm = nd["pos_mm"]
+        v = bm.verts.new((float(p_mm[0]) / 1000.0, float(p_mm[1]) / 1000.0, float(p_mm[2]) / 1000.0))
+        rx = float(nd.get("rx_mm", nd.get("r_mm", 10.0))) / 1000.0
+        rz = float(nd.get("rz_mm", nd.get("r_mm", rx * 1000.0))) / 1000.0
+        sv = v[skin_layer]
+        sv.radius = (rx, rz)
+        sv.use_root = bool(nd.get("parent") is None)
+        id_to_idx[nid] = len(node_meta)
+        node_meta.append((v, nd))
+
+    bm.verts.ensure_lookup_table()
+    # Ensure at least one root
+    if not any(v[skin_layer].use_root for v, _ in node_meta):
+        node_meta[0][0][skin_layer].use_root = True
+
+    edges_meta = []
+    for v, nd in node_meta:
+        pid = nd.get("parent")
+        if pid is not None:
+            pidx = id_to_idx.get(str(pid))
+            if pidx is None:
+                bm.free()
+                return {"error": f"Unknown parent node '{pid}' for node '{nd['id']}'"}
+            pv = node_meta[pidx][0]
+            try:
+                bm.edges.new((pv, v))
+            except ValueError:
+                pass
+            tag = str(nd.get("tag") or nd["id"])
+            edges_meta.append((pv.co.copy(), v.co.copy(), tag))
+
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    obj = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(obj)
+    bpy.context.view_layer.objects.active = obj
+
+    skin = obj.modifiers.new("Skin", 'SKIN')
+    skin.use_smooth_shade = True
+    skin.branch_smoothing = float(params.get("branch_smoothing", 0.35))
+
+    # Evaluate Skin modifier into clean L0 quad cage
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    ev = obj.evaluated_get(dg)
+    ev_me = ev.to_mesh()
+    bm2 = bmesh.new()
+    bm2.from_mesh(ev_me)
+    ev.to_mesh_clear()
+    obj.modifiers.remove(skin)
+
+    bmesh.ops.remove_doubles(bm2, verts=bm2.verts[:], dist=1e-5)
+    bmesh.ops.recalc_face_normals(bm2, faces=bm2.faces[:])
+    bm2.verts.ensure_lookup_table()
+    bm2.faces.ensure_lookup_table()
+
+    v0 = [[round(float(v.co.x), 6), round(float(v.co.y), 6), round(float(v.co.z), 6)] for v in bm2.verts]
+    f0 = [[int(v.index) for v in f.verts] for f in bm2.faces]
+
+    # Auto-tag each L0 face by nearest bone segment
+    tags_l0 = {}
+    for fi, f in enumerate(bm2.faces):
+        fc = f.calc_center_median()
+        best_d = float("inf")
+        best_tag = "base"
+        for a, b, tname in edges_meta:
+            ab = b - a
+            ab_len2 = ab.length_squared
+            t = max(0.0, min(1.0, (fc - a).dot(ab) / ab_len2)) if ab_len2 > 1e-12 else 0.0
+            proj = a + ab * t
+            d = (fc - proj).length
+            if d < best_d:
+                best_d = d
+                best_tag = tname
+        tags_l0.setdefault(best_tag, []).append(fi)
+    bm2.free()
+
+    data = {
+        "v0": v0,
+        "f0": f0,
+        "max_level": levels,
+        "display_level": levels,
+        "deltas": {},
+        "tags": {"0": tags_l0},
+    }
+    eval_res = _sync_blender_mesh(obj, data)
+    level_stats = [
+        {"level": i, "verts": len(eval_res["V"][i]), "faces": len(eval_res["topo"][i]["faces"])}
+        for i in range(levels + 1)
+    ]
+    return {
+        "success": True,
+        "object": obj.name,
+        "levels": level_stats,
+        "tags": {k: len(v) for k, v in sorted(tags_l0.items())},
+        "status_focus": obj.name,
+    }
+
+
+def lod_tag(params):
+    """Assign a semantic region tag to faces at a given LOD level (inherited by all finer levels)."""
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+    name = (params.get("name") or "").strip()
+    if not name:
+        return {"error": "`name` is required"}
+    level = int(params.get("level", 0))
+    max_level = int(data["max_level"])
+    if level < 0 or level > max_level:
+        return {"error": f"level must be 0..{max_level}"}
+
+    topos = _get_pyramid_topo(len(data["v0"]), data["f0"], max_level)
+    n_f = len(topos[level]["faces"])
+    fids = [fi for fi in _parse_int_list(params.get("faces")) if 0 <= fi < n_f]
+    if not fids:
+        return {"error": "No valid face indices provided"}
+
+    tags = data.setdefault("tags", {})
+    lvl_tags = tags.setdefault(str(level), {})
+    lvl_tags[name] = sorted(set(fids))
+    _save_lod(obj, data)
+    return {
+        "success": True,
+        "object": obj.name,
+        "tag": name,
+        "level": level,
+        "face_count": len(lvl_tags[name]),
+    }
+
+
+def lod_set_level(params):
+    """Set which LOD level is displayed on the Blender mesh (or grow max_level)."""
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+
+    if params.get("max_level") is not None:
+        new_max = max(0, min(5, int(params["max_level"])))
+        data["max_level"] = new_max
+        if int(data["display_level"]) > new_max:
+            data["display_level"] = new_max
+    if params.get("display_level") is not None:
+        dl = int(params["display_level"])
+        if dl < 0 or dl > int(data["max_level"]):
+            return {"error": f"display_level must be 0..{data['max_level']}"}
+        data["display_level"] = dl
+
+    eval_res = _sync_blender_mesh(obj, data)
+    dl = int(data["display_level"])
+    return {
+        "success": True,
+        "object": obj.name,
+        "max_level": int(data["max_level"]),
+        "display_level": dl,
+        "verts": len(eval_res["V"][dl]),
+        "faces": len(eval_res["topo"][dl]["faces"]),
+        "status_focus": obj.name,
+    }
+
+
+def _build_window_payload(obj, data, eval_res, win, include_faces=True, vert_limit=120):
+    """Format the current local-frame coordinate table + metadata for an open window."""
+    lvl = win["level"]
+    topo = eval_res["topo"][lvl]
+    V = eval_res["V"][lvl]
+    faces = topo["faces"]
+    N = _compute_vertex_normals(V, faces, topo.get("faces_arr"))
+    frame = win["frame"]
+
+    win_faces = win["faces"]
+    win_verts = win["verts"]
+    border_set = set(win["border_verts"])
+    depths = win["ring_depths"]
+
+    # Local mm positions & local normals
+    pts_mm = _to_local_mm(V[win_verts], frame)
+    nrms_l = _vec_to_local(N[win_verts], frame)
+
+    # Order vertices cleanly: by (ring_depth, rounded y, x, z) for readable structure
+    idx_map = {vi: k for k, vi in enumerate(win_verts)}
+    ordered_verts = sorted(
+        win_verts,
+        key=lambda vi: (
+            depths.get(vi, 0),
+            round(float(pts_mm[idx_map[vi], 1]), 1),
+            round(float(pts_mm[idx_map[vi], 0]), 1),
+            vi,
+        ),
+    )
+
+    lo = pts_mm.min(axis=0)
+    hi = pts_mm.max(axis=0)
+    span = hi - lo
+
+    verts_out = []
+    truncated = len(ordered_verts) > vert_limit
+    for vi in ordered_verts[:vert_limit]:
+        k = idx_map[vi]
+        p = pts_mm[k]
+        n = nrms_l[k]
+        verts_out.append({
+            "id": int(vi),
+            "border": vi in border_set,
+            "ring": int(depths.get(vi, 0)),
+            "pos_mm": [round(float(p[0]), 2), round(float(p[1]), 2), round(float(p[2]), 2)],
+            "normal": [round(float(n[0]), 2), round(float(n[1]), 2), round(float(n[2]), 2)],
+        })
+
+    faces_out = []
+    if include_faces:
+        pf = topo["parent_faces"]
+        for fi in win_faces[:120]:
+            faces_out.append({
+                "id": int(fi),
+                "verts": [int(x) for x in faces[fi]],
+                "parent": int(pf[fi]),
+            })
+
+    warning = None
+    if len(win_verts) > _SOFT_VERT_WARN:
+        warning = (
+            f"Window has {len(win_verts)} verts (> {_SOFT_VERT_WARN} recommended). "
+            f"Consider inspecting at L{max(0, lvl-1)} or narrowing to a smaller face subset."
+        )
+
+    return {
+        "success": True,
+        "window_id": win["id"],
+        "object": obj.name,
+        "level": lvl,
+        "max_level": int(data["max_level"]),
+        "display_level": int(data["display_level"]),
+        "total_verts_at_level": len(V),
+        "total_faces_at_level": len(faces),
+        "scope": win["scope"],
+        "n_verts": len(win_verts),
+        "n_faces": len(win_faces),
+        "n_border": len(border_set),
+        "n_interior": len(win_verts) - len(border_set),
+        "truncated_verts": truncated,
+        "warning": warning,
+        "frame": {
+            "kind": frame["kind"],
+            "origin_obj_mm": [round(float(c) * 1000.0, 2) for c in frame["origin"]],
+            "X_in_obj": _axis_word(frame["X"]),
+            "Y_in_obj": _axis_word(frame["Y"]),
+            "Z_in_obj": _axis_word(frame["Z"]),
+            "X_vec": [round(float(c), 4) for c in frame["X"]],
+            "Y_vec": [round(float(c), 4) for c in frame["Y"]],
+            "Z_vec": [round(float(c), 4) for c in frame["Z"]],
+        },
+        "bounds_local_mm": {
+            "X": [round(float(lo[0]), 2), round(float(hi[0]), 2)],
+            "Y": [round(float(lo[1]), 2), round(float(hi[1]), 2)],
+            "Z": [round(float(lo[2]), 2), round(float(hi[2]), 2)],
+            "span": [round(float(span[0]), 2), round(float(span[1]), 2), round(float(span[2]), 2)],
+        },
+        "verts": verts_out,
+        "faces": faces_out,
+    }
+
+
+def _open_window_internal(obj, data, level, win_faces, scope_desc, frame_mode="auto", parent_wid=None):
+    eval_res = _evaluate_pyramid(data)
+    topo = eval_res["topo"][level]
+    faces = topo["faces"]
+    V = eval_res["V"][level]
+
+    win_face_set = set(win_faces)
+    win_verts = sorted({int(vi) for fi in win_faces for vi in faces[fi]})
+
+    # Border verts: incident to at least one face outside win_face_set
+    outside_verts = set()
+    if len(win_face_set) < len(faces):
+        for fi, f in enumerate(faces):
+            if fi not in win_face_set:
+                for vi in f:
+                    outside_verts.add(int(vi))
+    border_verts = sorted(set(win_verts) & outside_verts)
+
+    frame = _compute_window_frame(V, faces, win_faces, border_verts, win_verts, frame_mode=frame_mode)
+    depths = _bfs_ring_depths(faces, win_faces, win_verts, border_verts)
+
+    _WIN_COUNTER[0] += 1
+    wid = f"w{_WIN_COUNTER[0]}"
+    win = {
+        "id": wid,
+        "object": obj.name,
+        "level": level,
+        "scope": scope_desc,
+        "faces": sorted(win_face_set),
+        "verts": win_verts,
+        "border_verts": border_verts,
+        "ring_depths": depths,
+        "frame": frame,
+        "parent": parent_wid,
+    }
+    _WINDOWS[wid] = win
+    _STACK.append(wid)
+    return _build_window_payload(obj, data, eval_res, win)
+
+
+def lod_open(params):
+    """Open a local-frame coordinate window at any LOD level (whole mesh, region tag,
+    seam between two regions, explicit faces, or parent_faces from level-1)."""
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack (call lod op=init first)"}
+
+    max_level = int(data["max_level"])
+    level = int(params.get("level", 0))
+    if level < 0 or level > max_level:
+        return {"error": f"level must be 0..{max_level}"}
+
+    topos = _get_pyramid_topo(len(data["v0"]), data["f0"], max_level)
+    faces = topos[level]["faces"]
+    n_f = len(faces)
+    frame_mode = (params.get("frame") or "auto").lower().strip()
+    expand = max(0, int(params.get("expand", 0)))
+
+    region = (params.get("region") or "").strip()
+    seam = (params.get("seam") or "").strip()
+    faces_param = params.get("faces")
+    parent_faces_param = params.get("parent_faces")
+
+    if seam:
+        parts = [p.strip() for p in seam.replace(":", ",").split(",") if p.strip()]
+        if len(parts) != 2:
+            return {"error": "`seam` must be 'regionA,regionB' (e.g. 'thumb,palm')"}
+        win_faces, serr = _seam_faces(data, topos, level, parts[0], parts[1], expand=max(1, expand))
+        if serr:
+            return {"error": serr}
+        scope_desc = f"seam={parts[0]}↔{parts[1]}"
+    elif region:
+        # Support comma-joined multi-region union (e.g. "thumb,palm")
+        rnames = [r.strip() for r in region.split(",") if r.strip()]
+        acc = set()
+        for rn in rnames:
+            rf = _faces_for_tag(data, topos, level, rn)
+            if rf is None:
+                avail = sorted(_all_tag_names(data).keys())
+                return {"error": f"Unknown region '{rn}'. Available tags: {avail}"}
+            acc.update(rf)
+        if expand > 0:
+            acc = _expand_faces(faces, acc, rings=expand)
+        win_faces = sorted(acc)
+        scope_desc = f"region={region}" + (f"+{expand}r" if expand else "")
+    elif parent_faces_param:
+        if level == 0:
+            return {"error": "`parent_faces` requires level >= 1"}
+        pf_ids = set(_parse_int_list(parent_faces_param))
+        pf_map = topos[level]["parent_faces"]
+        acc = {cfi for cfi, pfi in enumerate(pf_map) if pfi in pf_ids}
+        if expand > 0:
+            acc = _expand_faces(faces, acc, rings=expand)
+        win_faces = sorted(acc)
+        scope_desc = f"children(L{level-1}:{len(pf_ids)}f)"
+    elif faces_param:
+        fids = {fi for fi in _parse_int_list(faces_param) if 0 <= fi < n_f}
+        if not fids:
+            return {"error": f"No valid face indices in 0..{n_f-1}"}
+        if expand > 0:
+            fids = _expand_faces(faces, fids, rings=expand)
+        win_faces = sorted(fids)
+        scope_desc = f"faces({len(win_faces)}f)"
+    else:
+        win_faces = list(range(n_f))
+        scope_desc = "whole"
+
+    if not win_faces:
+        return {"error": "Selected window is empty"}
+
+    return _open_window_internal(obj, data, level, win_faces, scope_desc, frame_mode=frame_mode)
+
+
+def _get_active_window(window_id=None):
+    wid = window_id or (_STACK[-1] if _STACK else None)
+    if not wid or wid not in _WINDOWS:
+        return None, "No open LOD window (call `lod op=open` first)"
+    return _WINDOWS[wid], None
+
+
+def lod_zoom(params):
+    """Descend one LOD level from the active window into child faces of selected faces
+    (or into a region/seam)."""
+    win, err = _get_active_window(params.get("window_id"))
+    if err:
+        return {"error": err}
+    obj = bpy.data.objects.get(win["object"])
+    if obj is None:
+        return {"error": f"Object '{win['object']}' no longer exists"}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+
+    next_lvl = win["level"] + 1
+    if next_lvl > int(data["max_level"]):
+        return {"error": f"Already at max_level L{data['max_level']}. Raise max_level via `lod op=set_level max_level={next_lvl}` first."}
+
+    fids = _parse_int_list(params.get("faces"))
+    if not fids:
+        # Zoom into all faces of current window if none specified
+        fids = list(win["faces"])
+    pf_set = set(fids)
+    topos = _get_pyramid_topo(len(data["v0"]), data["f0"], int(data["max_level"]))
+    pf_map = topos[next_lvl]["parent_faces"]
+    child_faces = [cfi for cfi, pfi in enumerate(pf_map) if pfi in pf_set]
+    expand = max(0, int(params.get("expand", 0)))
+    if expand > 0:
+        child_faces = sorted(_expand_faces(topos[next_lvl]["faces"], child_faces, rings=expand))
+    if not child_faces:
+        return {"error": f"No child faces at L{next_lvl} for parent faces {sorted(pf_set)[:10]}"}
+
+    frame_mode = (params.get("frame") or "auto").lower().strip()
+    scope_desc = f"zoom({win['id']}:{len(pf_set)}f→L{next_lvl})"
+    return _open_window_internal(obj, data, next_lvl, child_faces, scope_desc, frame_mode=frame_mode, parent_wid=win["id"])
+
+
+def lod_up(params=None):
+    """Pop back to the parent LOD window on the stack."""
+    if len(_STACK) <= 1:
+        if not _STACK:
+            return {"error": "No open LOD windows"}
+        win = _WINDOWS[_STACK[-1]]
+    else:
+        _STACK.pop()
+        win = _WINDOWS[_STACK[-1]]
+    obj = bpy.data.objects.get(win["object"])
+    data = _load_lod(obj)
+    if obj is None or data is None:
+        return {"error": "Parent window object no longer exists"}
+    eval_res = _evaluate_pyramid(data)
+    return _build_window_payload(obj, data, eval_res, win)
+
+
+def lod_read(params=None):
+    """Re-read the active (or specified) LOD window with current coordinates."""
+    params = params or {}
+    win, err = _get_active_window(params.get("window_id"))
+    if err:
+        return {"error": err}
+    obj = bpy.data.objects.get(win["object"])
+    data = _load_lod(obj)
+    if obj is None or data is None:
+        return {"error": "Window object no longer exists"}
+    eval_res = _evaluate_pyramid(data)
+    return _build_window_payload(obj, data, eval_res, win)
+
+
+def lod_edit(params):
+    """Edit vertices inside an open LOD window in its derived local frame (mm).
+
+    Supported modes (composable in one call):
+      - `set`:       {vid: [x, y, z]} exact local-frame positions in mm
+      - `delta`:     {vid: [dx, dy, dz]} relative local-frame offsets in mm
+      - `push`:      {vid: dist_mm} (or scalar float applied to all interior verts)
+                     along each vertex's outward surface normal
+      - `translate`: [dx, dy, dz] mm applied across window (weighted by border falloff)
+      - `scale`:     [sx, sy, sz] or float about local origin (weighted by border falloff)
+      - `rotate_deg`:[rx, ry, rz] deg about local origin (weighted by border falloff)
+      - `smooth_iters`: int Laplacian relax passes inside the window (border pinned)
+      - `pin_border`: bool (default True for region-wide ops; explicit vid edits honor exact vids)
+      - `falloff`:   "smooth" (default) | "none" — ramps region-wide transforms across rings near border
+      - `mirror_x`:  bool (default False) — mirror edited local positions across object X=0
+
+    Automatically projects updates into tangent-space deltas at this LOD level and
+    propagates ("follows along") through all finer LODs up to display_level.
+    """
+    win, err = _get_active_window(params.get("window_id"))
+    if err:
+        return {"error": err}
+    obj = bpy.data.objects.get(win["object"])
+    if obj is None:
+        return {"error": f"Object '{win['object']}' no longer exists"}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+
+    lvl = win["level"]
+    eval_res = _evaluate_pyramid(data)
+    topo = eval_res["topo"][lvl]
+    V_cur = eval_res["V"][lvl].copy()
+    V_before = V_cur.copy()
+    N_cur = _compute_vertex_normals(V_cur, topo["faces"], topo.get("faces_arr"))
+    frame = win["frame"]
+
+    win_verts = win["verts"]
+    win_vset = set(win_verts)
+    border_set = set(win["border_verts"])
+    depths = win["ring_depths"]
+    max_depth = max(depths.values()) if depths else 0
+
+    pin_border = bool(params.get("pin_border", True))
+    falloff = (params.get("falloff") or "smooth").lower().strip()
+
+    # Compute per-vertex smooth weight for region-wide operations (translate/scale/rotate/scalar push)
+    def _region_weight(vi):
+        if not border_set:
+            return 1.0
+        d = depths.get(vi, 0)
+        if pin_border and d == 0:
+            return 0.0
+        if falloff == "none" or max_depth <= 1:
+            return 1.0
+        if d == 0:
+            return 0.35
+        if d == 1:
+            return 0.65 if max_depth >= 2 else 1.0
+        return 1.0
+
+    # Convert window verts to local mm
+    local_mm = {vi: _to_local_mm(V_cur[vi:vi + 1], frame)[0] for vi in win_verts}
+    local_nrm = {vi: _vec_to_local(N_cur[vi:vi + 1], frame)[0] for vi in win_verts}
+    edited_vids = set()
+
+    # 1. Region-wide transform (scale -> rotate -> translate in local frame)
+    sc = params.get("scale")
+    rot_deg = params.get("rotate_deg")
+    trans = params.get("translate")
+    if sc is not None or rot_deg is not None or trans is not None:
+        if sc is None:
+            sc_vec = np.array([1.0, 1.0, 1.0], dtype=np.float64)
+        elif isinstance(sc, (int, float)):
+            sc_vec = np.array([float(sc)] * 3, dtype=np.float64)
+        else:
+            sc_vec = np.array([float(x) for x in sc], dtype=np.float64)
+
+        if rot_deg is not None:
+            rx, ry, rz = (math.radians(float(x)) for x in rot_deg)
+            rot_m = mathutils.Euler((rx, ry, rz), 'XYZ').to_matrix()
+            R = np.array([[rot_m[r][c] for c in range(3)] for r in range(3)], dtype=np.float64)
+        else:
+            R = np.eye(3, dtype=np.float64)
+
+        t_vec = np.array([float(x) for x in trans], dtype=np.float64) if trans is not None else np.zeros(3)
+
+        for vi in win_verts:
+            w = _region_weight(vi)
+            if w <= 0.0:
+                continue
+            p0 = local_mm[vi]
+            p1 = (R @ (p0 * sc_vec)) + t_vec
+            local_mm[vi] = p0 + w * (p1 - p0)
+            edited_vids.add(vi)
+
+    # 2. Normal push (scalar or per-vert dict in mm)
+    push = params.get("push")
+    if push is not None:
+        if isinstance(push, (int, float)):
+            dist = float(push)
+            for vi in win_verts:
+                w = _region_weight(vi)
+                if w <= 0.0:
+                    continue
+                local_mm[vi] = local_mm[vi] + local_nrm[vi] * (dist * w)
+                edited_vids.add(vi)
+        elif isinstance(push, dict):
+            for k, v in push.items():
+                vi = int(k)
+                if vi not in win_vset:
+                    return {"error": f"Vertex v{vi} is not in open window {win['id']}"}
+                local_mm[vi] = local_mm[vi] + local_nrm[vi] * float(v)
+                edited_vids.add(vi)
+
+    # 3. Relative local delta {vid: [dx, dy, dz]} in mm
+    delta_map = params.get("delta")
+    if isinstance(delta_map, dict):
+        for k, v in delta_map.items():
+            vi = int(k)
+            if vi not in win_vset:
+                return {"error": f"Vertex v{vi} is not in open window {win['id']}"}
+            local_mm[vi] = local_mm[vi] + np.array([float(x) for x in v], dtype=np.float64)
+            edited_vids.add(vi)
+
+    # 4. Exact local set {vid: [x, y, z]} in mm
+    set_map = params.get("set")
+    if isinstance(set_map, dict):
+        for k, v in set_map.items():
+            vi = int(k)
+            if vi not in win_vset:
+                return {"error": f"Vertex v{vi} is not in open window {win['id']}"}
+            local_mm[vi] = np.array([float(x) for x in v], dtype=np.float64)
+            edited_vids.add(vi)
+
+    # 5. Optional Laplacian smooth passes inside window (always pins border if present)
+    smooth_iters = max(0, int(params.get("smooth_iters", 0)))
+    smooth_factor = float(params.get("smooth_factor", 0.5))
+    if smooth_iters > 0:
+        adj = {vi: set() for vi in win_verts}
+        for fi in win["faces"]:
+            f = topo["faces"][fi]
+            m = len(f)
+            for c in range(m):
+                a, b = int(f[c]), int(f[(c + 1) % m])
+                if a in adj and b in adj:
+                    adj[a].add(b)
+                    adj[b].add(a)
+        for _ in range(smooth_iters):
+            nxt = {}
+            for vi in win_verts:
+                if pin_border and vi in border_set:
+                    continue
+                nbs = adj.get(vi)
+                if not nbs:
+                    continue
+                avg = sum((local_mm[nb] for nb in nbs), np.zeros(3)) / len(nbs)
+                nxt[vi] = local_mm[vi] + smooth_factor * (avg - local_mm[vi])
+            for vi, p in nxt.items():
+                local_mm[vi] = p
+                edited_vids.add(vi)
+
+    if not edited_vids:
+        return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, or smooth_iters)"}
+
+    # Convert edited window verts back to object space
+    for vi in edited_vids:
+        V_cur[vi] = _from_local_mm(local_mm[vi:vi + 1] if False else np.array([local_mm[vi]]), frame)[0]
+
+    # Optional object-space mirror across X=0
+    if bool(params.get("mirror_x", False)):
+        # Find nearest mirror twin across X=0 in V_before
+        for vi in list(edited_vids):
+            p_old = V_before[vi]
+            if abs(p_old[0]) < 1e-4:
+                continue
+            mir_old = np.array([-p_old[0], p_old[1], p_old[2]])
+            dists = np.linalg.norm(V_before - mir_old, axis=1)
+            twin = int(np.argmin(dists))
+            if twin != vi and dists[twin] < 0.005:
+                p_new = V_cur[vi]
+                V_cur[twin] = np.array([-p_new[0], p_new[1], p_new[2]])
+                edited_vids.add(twin)
+
+    # Commit back into LOD representation (L0 v0 directly, or L>=1 tangent-frame deltas!)
+    max_move_mm = 0.0
+    if lvl == 0:
+        for vi in edited_vids:
+            d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
+            if d_mm > max_move_mm:
+                max_move_mm = d_mm
+            data["v0"][vi] = [round(float(V_cur[vi, 0]), 6), round(float(V_cur[vi, 1]), 6), round(float(V_cur[vi, 2]), 6)]
+    else:
+        v_hat = eval_res["V_base"][lvl]
+        T1, T2, N_f, scale_f = eval_res["frames"][lvl]
+        lvl_key = str(lvl)
+        lvl_deltas = data.setdefault("deltas", {}).setdefault(lvl_key, {})
+        for vi in edited_vids:
+            d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
+            if d_mm > max_move_mm:
+                max_move_mm = d_mm
+            diff = V_cur[vi] - v_hat[vi]
+            s = float(scale_f[vi])
+            du = float(np.dot(diff, T1[vi])) / s
+            dv = float(np.dot(diff, T2[vi])) / s
+            dn = float(np.dot(diff, N_f[vi])) / s
+            if abs(du) + abs(dv) + abs(dn) < 1e-8:
+                lvl_deltas.pop(str(vi), None)
+            else:
+                lvl_deltas[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
+
+    new_eval = _sync_blender_mesh(obj, data)
+    dl = int(data["display_level"])
+    return {
+        "success": True,
+        "window_id": win["id"],
+        "object": obj.name,
+        "level": lvl,
+        "propagated_to": int(data["max_level"]),
+        "display_level": dl,
+        "moved_verts": len(edited_vids),
+        "max_delta_mm": round(max_move_mm, 2),
+        "display_verts": len(new_eval["V"][dl]),
+        "display_faces": len(new_eval["topo"][dl]["faces"]),
+        "status_focus": obj.name,
+    }
+
+
+def lod_status(params=None):
+    """Report LOD pyramid summary, regions/tags, stored deltas, and open window stack."""
+    params = params or {}
+    obj, err = _resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = _load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+    eval_res = _evaluate_pyramid(data)
+    max_level = int(data["max_level"])
+    levels = []
+    for i in range(max_level + 1):
+        nd = len((data.get("deltas") or {}).get(str(i), {})) if i > 0 else len(data["v0"])
+        levels.append({
+            "level": i,
+            "verts": len(eval_res["V"][i]),
+            "faces": len(eval_res["topo"][i]["faces"]),
+            "stored_deltas": nd if i > 0 else None,
+        })
+    stack_info = [
+        {"id": wid, "object": _WINDOWS[wid]["object"], "level": _WINDOWS[wid]["level"], "scope": _WINDOWS[wid]["scope"], "verts": len(_WINDOWS[wid]["verts"])}
+        for wid in _STACK if wid in _WINDOWS
+    ]
+    return {
+        "success": True,
+        "object": obj.name,
+        "max_level": max_level,
+        "display_level": int(data["display_level"]),
+        "levels": levels,
+        "tags": _all_tag_names(data),
+        "window_stack": stack_info,
+    }
+
+
+def lod_reset(params=None):
+    reset()
+    return {"success": True, "reset": True}
+
+
+def get_window_render_spec(window_id=None):
+    """Internal helper for `inspect_render.lod_focus_sheet`: returns world-space
+    mesh/patch/frame geometry of the active LOD window."""
+    win, err = _get_active_window(window_id)
+    if err:
+        return None, err
+    obj = bpy.data.objects.get(win["object"])
+    if obj is None:
+        return None, f"Object '{win['object']}' not found"
+    data = _load_lod(obj)
+    if data is None:
+        return None, f"Object '{obj.name}' has no LOD stack"
+
+    eval_res = _evaluate_pyramid(data)
+    lvl = win["level"]
+    V_lvl = eval_res["V"][lvl]
+    faces_lvl = eval_res["topo"][lvl]["faces"]
+    dl = int(data["display_level"])
+    V_disp = eval_res["V"][dl]
+    faces_disp = eval_res["topo"][dl]["faces"]
+
+    # Map active window faces down to display_level faces if dl > lvl
+    disp_highlight = set(win["faces"])
+    if dl > lvl:
+        for step_lvl in range(lvl + 1, dl + 1):
+            pf = eval_res["topo"][step_lvl]["parent_faces"]
+            disp_highlight = {cfi for cfi, pfi in enumerate(pf) if pfi in disp_highlight}
+    elif dl < lvl:
+        # Map upward to parent faces
+        for step_lvl in range(lvl, dl, -1):
+            pf = eval_res["topo"][step_lvl]["parent_faces"]
+            disp_highlight = {pf[fi] for fi in disp_highlight}
+
+    return {
+        "window": win,
+        "object": obj,
+        "level": lvl,
+        "display_level": dl,
+        "V_lvl": V_lvl,
+        "faces_lvl": faces_lvl,
+        "win_faces_lvl": win["faces"],
+        "win_verts_lvl": win["verts"],
+        "V_disp": V_disp,
+        "faces_disp": faces_disp,
+        "highlight_disp_faces": sorted(disp_highlight),
+        "frame": win["frame"],
+    }, None
+
+
+TOOLS = {
+    "lod_init": lod_init,
+    "lod_create_box": lod_create_box,
+    "lod_branch": lod_branch,
+    "lod_from_skeleton": lod_from_skeleton,
+    "lod_tag": lod_tag,
+    "lod_set_level": lod_set_level,
+    "lod_open": lod_open,
+    "lod_zoom": lod_zoom,
+    "lod_up": lod_up,
+    "lod_read": lod_read,
+    "lod_edit": lod_edit,
+    "lod_status": lod_status,
+    "lod_reset": lod_reset,
+}

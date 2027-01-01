@@ -60,7 +60,10 @@ _FONT_5X7 = {
     "U": ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
     "V": ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
     "W": ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+    "X": ["10001", "10001", "01010", "00100", "01010", "10001", "10001"],
     "Y": ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+    "Z": ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
+    "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
     "0": ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
     "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
     "2": ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
@@ -1361,9 +1364,378 @@ def calibrate_assets(params=None):
             pass
 
 
+def _make_oriented_bar(name, start, direction, length, color, thickness=0.004):
+    """Spawn a glowing cylinder/box bar along an arbitrary unit direction vector."""
+    d = direction.normalized()
+    bm = bmesh.new()
+    bmesh.ops.create_cone(
+        bm,
+        cap_ends=True,
+        cap_tris=False,
+        segments=8,
+        radius1=thickness,
+        radius2=thickness * 0.85,
+        depth=length,
+    )
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    obj = bpy.data.objects.new(name, me)
+    obj.location = start + d * (length * 0.5)
+    obj.rotation_euler = d.to_track_quat('Z', 'Y').to_euler()
+    mat = bpy.data.materials.new(name=f"_BB_LodAxis_{uuid.uuid4().hex[:5]}")
+    if mat.node_tree is None:
+        mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new('ShaderNodeOutputMaterial')
+    emit = nt.nodes.new('ShaderNodeEmission')
+    emit.inputs['Color'].default_value = (*color, 1.0)
+    emit.inputs['Strength'].default_value = 3.2
+    nt.links.new(emit.outputs['Emission'], out.inputs['Surface'])
+    obj.data.materials.append(mat)
+    return obj, mat
+
+
+def _build_overlay_wire_nodegroup(wire_mat, radius):
+    """Keep the mesh's own per-face material slots while adding true quad wireframe tubes."""
+    ng = bpy.data.node_groups.new(f"_BB_LodWire_{uuid.uuid4().hex[:6]}", 'GeometryNodeTree')
+    ng.interface.new_socket('Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+    ng.interface.new_socket('Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    ns = ng.nodes
+    ls = ng.links
+    gin = ns.new('NodeGroupInput')
+    gout = ns.new('NodeGroupOutput')
+    m2c = ns.new('GeometryNodeMeshToCurve')
+    circ = ns.new('GeometryNodeCurvePrimitiveCircle')
+    circ.inputs['Resolution'].default_value = 3
+    circ.inputs['Radius'].default_value = float(radius)
+    c2m = ns.new('GeometryNodeCurveToMesh')
+    sm_wire = ns.new('GeometryNodeSetMaterial')
+    sm_wire.inputs['Material'].default_value = wire_mat
+    join = ns.new('GeometryNodeJoinGeometry')
+
+    ls.new(gin.outputs[0], join.inputs['Geometry'])
+    ls.new(gin.outputs[0], m2c.inputs['Mesh'])
+    ls.new(m2c.outputs['Curve'], c2m.inputs['Curve'])
+    ls.new(circ.outputs['Curve'], c2m.inputs['Profile Curve'])
+    ls.new(c2m.outputs['Mesh'], sm_wire.inputs['Geometry'])
+    ls.new(sm_wire.outputs['Geometry'], join.inputs['Geometry'])
+    ls.new(join.outputs['Geometry'], gout.inputs[0])
+    return ng
+
+
+def _fit_camera_along_dir(cam_data, corners, center, dir_from_subj, up_hint, res_x, res_y, fill=0.72):
+    d = dir_from_subj.normalized()
+    forward = -d
+    up_h = up_hint.normalized()
+    if abs(forward.dot(up_h)) > 0.98:
+        up_h = mathutils.Vector((0.0, 0.0, 1.0))
+        if abs(forward.dot(up_h)) > 0.98:
+            up_h = mathutils.Vector((1.0, 0.0, 0.0))
+    right = forward.cross(up_h).normalized()
+    up = right.cross(forward).normalized()
+    tan_h, tan_v = _fov_half_tangents(cam_data, res_x, res_y)
+    fill = max(0.2, min(0.92, float(fill)))
+    need = 0.03
+    for c in corners:
+        rel = c - center
+        rx = abs(rel.dot(right))
+        ry = abs(rel.dot(up))
+        rz = rel.dot(forward)
+        need = max(need, rx / (fill * tan_h) - rz, ry / (fill * tan_v) - rz)
+    return max(need, 0.03), right, up
+
+
+def _aim_camera_with_up(cam_obj, pos, target, up_hint):
+    cam_obj.location = pos
+    forward = (target - pos).normalized()
+    up_h = up_hint.normalized()
+    if abs(forward.dot(up_h)) > 0.98:
+        up_h = mathutils.Vector((0.0, 0.0, 1.0))
+        if abs(forward.dot(up_h)) > 0.98:
+            up_h = mathutils.Vector((1.0, 0.0, 0.0))
+    right = forward.cross(up_h).normalized()
+    up = right.cross(forward).normalized()
+    rot = mathutils.Matrix((
+        (right.x, up.x, -forward.x),
+        (right.y, up.y, -forward.y),
+        (right.z, up.z, -forward.z),
+    ))
+    cam_obj.rotation_euler = rot.to_euler()
+
+
+def lod_focus_sheet(params=None):
+    """Render a 2x2 visual inspection sheet for the active LOD window.
+
+    Shows the active patch highlighted in coral-amber over neutral clay with true
+    quad wireframe and RGB local frame axis bars (+X red, +Y green, +Z blue):
+      Tile 1: PATCH +Z (top/normal view)
+      Tile 2: PATCH 3/4 (oblique view showing depth + RGB axes)
+      Tile 3: PATCH +X (side/profile view)
+      Tile 4: CONTEXT (whole object showing patch location & neighbors)
+    """
+    from . import lod as lod_mod
+
+    params = params or {}
+    spec, err = lod_mod.get_window_render_spec(params.get("window_id"))
+    if err:
+        return {"error": err}
+
+    basis = (params.get("basis") or "window_lod").lower().strip()
+    if basis not in ("window_lod", "display"):
+        return {"error": "basis must be 'window_lod' or 'display'"}
+
+    tile_size = max(160, min(768, int(params.get("tile_size") or 512)))
+    samples = max(1, int(params.get("samples") or 16))
+    show_wire = bool(params.get("wireframe", True))
+    out_path = params.get("filepath")
+    if out_path:
+        out_path = os.path.abspath(os.path.expanduser(out_path))
+    else:
+        base_dir = os.path.expanduser("~/blender-designs/turnarounds")
+        os.makedirs(base_dir, exist_ok=True)
+        out_path = os.path.join(base_dir, f"lod_{spec['window']['id']}_{uuid.uuid4().hex[:5]}.png")
+
+    obj = spec["object"]
+    mw = obj.matrix_world
+    rot_m = mw.to_3x3()
+    frame = spec["frame"]
+    orig_w = mw @ mathutils.Vector([float(c) for c in frame["origin"]])
+    fx_w = (rot_m @ mathutils.Vector([float(c) for c in frame["X"]])).normalized()
+    fy_w = (rot_m @ mathutils.Vector([float(c) for c in frame["Y"]])).normalized()
+    fz_w = (rot_m @ mathutils.Vector([float(c) for c in frame["Z"]])).normalized()
+
+    if basis == "window_lod":
+        V_use = spec["V_lvl"]
+        faces_use = spec["faces_lvl"]
+        hl_set = set(spec["win_faces_lvl"])
+    else:
+        V_use = spec["V_disp"]
+        faces_use = spec["faces_disp"]
+        hl_set = set(spec["highlight_disp_faces"])
+
+    # Compute world-space corners of the active patch AND whole object
+    patch_vids = sorted({int(vi) for fi in hl_set for vi in faces_use[fi]})
+    patch_pts_w = [mw @ mathutils.Vector((float(V_use[vi, 0]), float(V_use[vi, 1]), float(V_use[vi, 2]))) for vi in patch_vids]
+    all_pts_w = [mw @ mathutils.Vector((float(p[0]), float(p[1]), float(p[2]))) for p in V_use]
+
+    def _bbox_corners_from_pts(pts):
+        xs = [p.x for p in pts]
+        ys = [p.y for p in pts]
+        zs = [p.z for p in pts]
+        lo = mathutils.Vector((min(xs), min(ys), min(zs)))
+        hi = mathutils.Vector((max(xs), max(ys), max(zs)))
+        ctr = (lo + hi) * 0.5
+        diag = max((hi - lo).length, 1e-4)
+        corners = [
+            mathutils.Vector((x, y, z))
+            for x in (lo.x, hi.x)
+            for y in (lo.y, hi.y)
+            for z in (lo.z, hi.z)
+        ]
+        return ctr, diag, corners
+
+    patch_ctr, patch_diag, patch_corners = _bbox_corners_from_pts(patch_pts_w)
+    whole_ctr, whole_diag, whole_corners = _bbox_corners_from_pts(all_pts_w)
+
+    scene = bpy.context.scene
+    saved = {
+        "engine": scene.render.engine,
+        "rx": scene.render.resolution_x,
+        "ry": scene.render.resolution_y,
+        "rp": scene.render.resolution_percentage,
+        "fmt": scene.render.image_settings.file_format,
+        "filepath": scene.render.filepath,
+        "camera": scene.camera,
+        "world": scene.world,
+        "cycles_samples": scene.cycles.samples if hasattr(scene, "cycles") else None,
+        "cycles_denoise": scene.cycles.use_denoising if hasattr(scene, "cycles") else None,
+    }
+    saved_hide_render = [(o, bool(o.hide_render)) for o in scene.objects]
+    temp_objs = []
+    temp_mats = []
+    temp_ngs = []
+    temp_worlds = []
+    tile_dir = tempfile.mkdtemp(prefix="bb_lod_")
+
+    try:
+        try:
+            engine = _pick_render_engine(scene, params.get("engine"))
+        except TypeError:
+            return {"error": f"render engine unavailable; available: {_available_engines()}"}
+
+        for o, _ in saved_hide_render:
+            o.hide_render = True
+
+        scene.render.resolution_x = tile_size
+        scene.render.resolution_y = tile_size
+        scene.render.resolution_percentage = 100
+        scene.render.image_settings.file_format = 'PNG'
+        if engine == 'CYCLES':
+            scene.cycles.samples = samples
+            scene.cycles.use_denoising = True
+
+        tw = _make_neutral_world()
+        temp_worlds.append(tw)
+        scene.world = tw
+
+        # Build temporary dual-material display mesh
+        clay_mat = _make_clay_material("_BB_LodClay", color=(0.48, 0.47, 0.45, 1.0), roughness=0.62)
+        hl_mat = _make_clay_material("_BB_LodHL", color=(0.94, 0.44, 0.16, 1.0), roughness=0.45)
+        wire_mat = _make_wire_material("_BB_LodWireMat", color=(0.05, 0.06, 0.09, 1.0))
+        temp_mats.extend([clay_mat, hl_mat, wire_mat])
+
+        bm = bmesh.new()
+        bverts = [bm.verts.new((float(p[0]), float(p[1]), float(p[2]))) for p in V_use]
+        for fi, f in enumerate(faces_use):
+            try:
+                bf = bm.faces.new([bverts[i] for i in f])
+                bf.material_index = 1 if fi in hl_set else 0
+            except ValueError:
+                pass
+        bm.normal_update()
+        tmp_me = bpy.data.meshes.new(f"_BB_LodProxy_{uuid.uuid4().hex[:5]}")
+        bm.to_mesh(tmp_me)
+        bm.free()
+        for p in tmp_me.polygons:
+            p.use_smooth = (basis == "display")
+        tmp_me.materials.append(clay_mat)
+        tmp_me.materials.append(hl_mat)
+
+        proxy_obj = bpy.data.objects.new(f"_BB_LodProxy_{uuid.uuid4().hex[:5]}", tmp_me)
+        proxy_obj.matrix_world = mw.copy()
+        scene.collection.objects.link(proxy_obj)
+        temp_objs.append(proxy_obj)
+
+        if show_wire:
+            w_rad = max(whole_diag * 0.0022, 0.00025)
+            ng = _build_overlay_wire_nodegroup(wire_mat, w_rad)
+            temp_ngs.append(ng)
+            mod = proxy_obj.modifiers.new("_BB_LodWire", 'NODES')
+            mod.node_group = ng
+
+        # Spawn local RGB axis bars at window local origin (+X red, +Y green, +Z blue)
+        axis_len = max(patch_diag * 0.42, whole_diag * 0.14)
+        axis_thick = max(patch_diag * 0.018, whole_diag * 0.006, 0.0008)
+        ax_x, mx = _make_oriented_bar("_BB_LodAxX", orig_w, fx_w, axis_len, (1.0, 0.10, 0.10), axis_thick)
+        ax_y, my = _make_oriented_bar("_BB_LodAxY", orig_w, fy_w, axis_len, (0.10, 0.95, 0.18), axis_thick)
+        ax_z, mz = _make_oriented_bar("_BB_LodAxZ", orig_w, fz_w, axis_len, (0.16, 0.42, 1.0), axis_thick)
+        for ao in (ax_x, ax_y, ax_z):
+            scene.collection.objects.link(ao)
+            temp_objs.append(ao)
+        temp_mats.extend([mx, my, mz])
+
+        # Include axis endpoints in patch framing corners so axes never clip
+        axis_pts = [orig_w, orig_w + fx_w * axis_len, orig_w + fy_w * axis_len, orig_w + fz_w * axis_len]
+        frame_corners = patch_corners + axis_pts
+
+        lights = _spawn_studio_rig(scene, whole_ctr, max(whole_diag, 0.25))
+        temp_objs.extend(lights)
+
+        cam_data = bpy.data.cameras.new(name="_BB_LodCam")
+        cam_data.lens = 55.0
+        cam_data.clip_start = max(0.0005, whole_diag * 0.001)
+        cam_data.clip_end = max(50.0, whole_diag * 100.0)
+        cam_obj = bpy.data.objects.new(name="_BB_LodCam", object_data=cam_data)
+        scene.collection.objects.link(cam_obj)
+        temp_objs.append(cam_obj)
+        scene.camera = cam_obj
+
+        bpy.context.view_layer.update()
+
+        views = [
+            ("PATCH +Z", fz_w, fy_w, patch_ctr, frame_corners, 0.68),
+            ("PATCH 3/4", (fx_w * 0.55 - fy_w * 0.60 + fz_w * 0.65).normalized(), fz_w, patch_ctr, frame_corners, 0.68),
+            ("PATCH +X", fx_w, fz_w, patch_ctr, frame_corners, 0.68),
+            ("CONTEXT", mathutils.Vector((0.50, -0.65, 0.58)).normalized(), mathutils.Vector((0.0, 0.0, 1.0)), whole_ctr, whole_corners + axis_pts, 0.72),
+        ]
+
+        tile_paths = []
+        labels = []
+        for idx, (lbl, d_from, up_h, ctr, crn, fl) in enumerate(views):
+            dist, _, _ = _fit_camera_along_dir(cam_data, crn, ctr, d_from, up_h, tile_size, tile_size, fill=fl)
+            _aim_camera_with_up(cam_obj, ctr + d_from * dist, ctr, up_h)
+            tp = os.path.join(tile_dir, f"lod_{idx}.png")
+            scene.render.filepath = tp
+            bpy.ops.render.render(write_still=True)
+            tile_paths.append(tp)
+            labels.append(lbl)
+
+        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path)
+        return {
+            "success": True,
+            "window_id": spec["window"]["id"],
+            "object": obj.name,
+            "level": spec["level"],
+            "basis": basis,
+            "filepath": out_path,
+            "bytes": os.path.getsize(out_path) if os.path.isfile(out_path) else 0,
+            "resolution": [out_w, out_h],
+            "engine": engine,
+            "samples": samples,
+        }
+    finally:
+        for o, prev in saved_hide_render:
+            try:
+                o.hide_render = prev
+            except Exception:
+                pass
+        scene.camera = saved["camera"]
+        scene.world = saved["world"]
+        scene.render.engine = saved["engine"]
+        scene.render.resolution_x = saved["rx"]
+        scene.render.resolution_y = saved["ry"]
+        scene.render.resolution_percentage = saved["rp"]
+        scene.render.image_settings.file_format = saved["fmt"]
+        scene.render.filepath = saved["filepath"]
+        if saved["cycles_samples"] is not None:
+            scene.cycles.samples = saved["cycles_samples"]
+        if saved["cycles_denoise"] is not None:
+            scene.cycles.use_denoising = saved["cycles_denoise"]
+        for obj_t in temp_objs:
+            data_t = obj_t.data
+            try:
+                bpy.data.objects.remove(obj_t, do_unlink=True)
+            except Exception:
+                pass
+            if data_t is not None:
+                try:
+                    if isinstance(data_t, bpy.types.Camera):
+                        bpy.data.cameras.remove(data_t)
+                    elif isinstance(data_t, bpy.types.Light):
+                        bpy.data.lights.remove(data_t)
+                    elif isinstance(data_t, bpy.types.Mesh):
+                        bpy.data.meshes.remove(data_t)
+                except Exception:
+                    pass
+        for ng in temp_ngs:
+            try:
+                bpy.data.node_groups.remove(ng)
+            except Exception:
+                pass
+        for mat in temp_mats:
+            try:
+                bpy.data.materials.remove(mat)
+            except Exception:
+                pass
+        for tw in temp_worlds:
+            try:
+                bpy.data.worlds.remove(tw)
+            except Exception:
+                pass
+        try:
+            for fn in os.listdir(tile_dir):
+                os.remove(os.path.join(tile_dir, fn))
+            os.rmdir(tile_dir)
+        except Exception:
+            pass
+
+
 TOOLS = {
     "turnaround_sheet": turnaround_sheet,
     "calibrate_assets": calibrate_assets,
+    "lod_focus_sheet": lod_focus_sheet,
     "render_to_file": render_to_file,
     "rig_around": rig_around,
     "render_settings": render_settings,

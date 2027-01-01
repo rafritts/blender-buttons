@@ -18,7 +18,7 @@ sys.path.insert(0, ROOT)
 import bpy  # noqa: E402
 from extension import common, server as bb_server, state  # noqa: E402
 
-OUT_DIR = "/home/restless/.gemini/antigravity-cli/brain/77100140-cb13-4955-be66-a2d44966864e/scratch/bb_sa_test"
+OUT_DIR = os.path.join(tempfile.gettempdir(), "bb_sa_test")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 failures = []

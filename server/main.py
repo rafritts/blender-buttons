@@ -18,7 +18,7 @@ from server.tools import (  # noqa: F401, E402
     file_tool,
     history_tool,
     inspect_tool,
-    look_tool,
+    lod_tool,
     scene_tool,
     validate_tool,
 )

@@ -7,6 +7,7 @@ Usage:
 import math
 import os
 import sys
+import tempfile
 
 V2_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, V2_ROOT)
@@ -15,7 +16,7 @@ import bpy  # noqa: E402
 from extension import server as bb_server  # noqa: E402
 from extension import state  # noqa: E402
 
-OUT_DIR = "/home/restless/.gemini/antigravity-cli/brain/77100140-cb13-4955-be66-a2d44966864e/scratch"
+OUT_DIR = os.path.join(tempfile.gettempdir(), "bb_e2e_test")
 os.makedirs(OUT_DIR, exist_ok=True)
 
 failures = []
@@ -369,9 +370,11 @@ check("Dish rests on Backdrop with contacts > 0", by_obj["Dish"]["support"] == "
 check("Donut rests on Dish (not hijacked by Backdrop)", by_obj["Donut"]["support"] == "Dish", by_obj["Donut"])
 check("Donut has contacts > 0 and ~0mm clearance", by_obj["Donut"]["contacts"] > 0 and abs(by_obj["Donut"]["clearance_mm"]) <= 1.5, by_obj["Donut"])
 
-print("== 7. look window open + inspect rig fit=True + turnaround sheets ==")
-lk = run("look_window", target="Donut")
-check("look_window opened", lk.get("success") is True, lk)
+print("== 7. lod window open + inspect rig fit=True + turnaround sheets ==")
+li = run("lod_init", target="Donut", levels=1)
+check("lod_init on Donut succeeded", li.get("success") is True, li)
+lo = run("lod_open", target="Donut", level=0)
+check("lod_open opened", lo.get("success") is True and lo.get("n_verts", 0) > 0, lo)
 
 # Rig an 85mm camera with fit=True on Dish + Donut
 cd = bpy.data.cameras.new("HeroCam")

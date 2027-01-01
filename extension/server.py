@@ -12,6 +12,7 @@ from . import (
     history,
     inspect_render,
     introspect,
+    lod,
     quality,
     queries,
     runner,
@@ -19,7 +20,6 @@ from . import (
     shapes,
     state,
     validation,
-    windows,
 )
 
 _TOOL_MODULES = (
@@ -30,7 +30,7 @@ _TOOL_MODULES = (
     queries,
     shapes,
     handles,
-    windows,
+    lod,
     inspect_render,
     scene_ops,
     history,
@@ -53,7 +53,13 @@ LOCK_EXEMPT_TOOLS = (
         "get_scene_tree",
         "get_selection",
         "vram_audit",
-        "look_window",
+        "lod_open",
+        "lod_zoom",
+        "lod_up",
+        "lod_read",
+        "lod_status",
+        "lod_reset",
+        "lod_focus_sheet",
         "ping",
     }
 )
