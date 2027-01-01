@@ -1786,7 +1786,19 @@ def lod_open(params):
         return {"error": f"Object '{obj.name}' has no LOD stack (call lod op=init first)"}
 
     max_level = int(data["max_level"])
-    level = int(params.get("level", 0))
+    lvl_raw = params.get("level", 0)
+    if isinstance(lvl_raw, str):
+        ls = lvl_raw.strip().lower()
+        if ls in ("display", "disp", "active"):
+            level = int(data.get("display_level", max_level))
+        elif ls in ("max", "finest", "top"):
+            level = max_level
+        else:
+            level = int(ls)
+    else:
+        level = int(lvl_raw)
+        if level < 0:
+            level = int(data.get("display_level", max_level))
     if level < 0 or level > max_level:
         return {"error": f"level must be 0..{max_level}"}
 
@@ -2161,7 +2173,7 @@ def lod_edit(params):
     if not wid_arg and any(params.get(k) for k in ("target", "region", "seam", "around", "around_mm", "loop_edge", "plane_range", "z_range_mm")):
         open_p = {
             "target": params.get("target") or "",
-            "level": int(params.get("level", 0)),
+            "level": params.get("level", 0),
             "frame": params.get("frame") or "object",
             "expand": int(params.get("expand", 0)),
         }
@@ -2416,7 +2428,30 @@ def lod_edit(params):
                 pts_raw = [local_mm[vi].tolist() for vi in vpath]
             if not pts_raw:
                 return {"error": "crease_line requires non-empty `points`, `edge_path`, or `verts_path`"}
-            poly = np.array([[float(c) for c in pt] for pt in pts_raw], dtype=np.float64)
+            # Resolve optional "pin:name" waypoints inside `points`
+            resolved_pts = []
+            pins_cache = None
+            for pt in pts_raw:
+                if isinstance(pt, str):
+                    pname = pt.strip()[4:] if pt.strip().startswith("pin:") else pt.strip()
+                    if pins_cache is None:
+                        pins_cache = lod_pins.eval_all_pins_mm(data, eval_res)
+                    if pname not in pins_cache:
+                        return {"error": f"crease_line waypoint pin '{pname}' not found"}
+                    pm = np.array(pins_cache[pname], dtype=np.float64) / 1000.0
+                    resolved_pts.append(_to_local_mm(np.array([pm]), frame)[0])
+                else:
+                    resolved_pts.append(np.array([float(c) for c in pt], dtype=np.float64))
+            # Optional surface projection: snap waypoints onto nearest window vertices & connect via geodesic edge path!
+            if bool(spec.get("project_to_surface", False)) and len(resolved_pts) >= 2 and win_verts:
+                wp_vids = [min(win_verts, key=lambda vi: float(np.linalg.norm(local_mm[vi] - p_w))) for p_w in resolved_pts]
+                win_face_list = [topo["faces"][fi] for fi in win["faces"]]
+                vpath = lod_pins.shortest_edge_path(V_cur, win_face_list, win_verts, wp_vids)
+                if vpath:
+                    resolved_pts = [local_mm[vi] for vi in vpath]
+                else:
+                    resolved_pts = [local_mm[vi] for vi in wp_vids]
+            poly = np.array(resolved_pts, dtype=np.float64)
             radius = max(1e-3, float(spec.get("radius_mm", 6.0)))
             depth = float(spec.get("depth_mm", -2.0))
             pinch = max(-0.85, min(0.85, float(spec.get("pinch", 0.35))))
@@ -2481,7 +2516,7 @@ def lod_edit(params):
             return {"error": "`grab` must be a dict or list of dicts"}
 
         for gs in grab_list:
-            anchor = gs.get("anchor")
+            anchor = gs.get("anchor") if gs.get("anchor") is not None else gs.get("anchor_mm")
             radius_mm = max(0.5, float(gs.get("radius_mm", 25.0)))
             metric = str(gs.get("metric", "geodesic")).lower().strip()
             fall_kind = str(gs.get("falloff", "smooth")).lower().strip()
