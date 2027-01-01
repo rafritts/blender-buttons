@@ -1616,18 +1616,31 @@ def lod_focus_sheet(params=None):
             mod.node_group = ng
 
         # Spawn local RGB axis bars at window local origin (+X red, +Y green, +Z blue)
-        axis_len = max(patch_diag * 0.42, whole_diag * 0.14)
+        # On wrapped/concave seams where centroid falls inside the volume, lift the visual
+        # gizmo slightly onto the outward (+Z) patch surface so none of the 3 axes are occluded.
+        axis_len = max(patch_diag * 0.45, whole_diag * 0.14)
         axis_thick = max(patch_diag * 0.018, whole_diag * 0.006, 0.0008)
-        ax_x, mx = _make_oriented_bar("_BB_LodAxX", orig_w, fx_w, axis_len, (1.0, 0.10, 0.10), axis_thick)
-        ax_y, my = _make_oriented_bar("_BB_LodAxY", orig_w, fy_w, axis_len, (0.10, 0.95, 0.18), axis_thick)
-        ax_z, mz = _make_oriented_bar("_BB_LodAxZ", orig_w, fz_w, axis_len, (0.16, 0.42, 1.0), axis_thick)
+        gizmo_orig_w = orig_w.copy()
+        if frame.get("kind") == "auto-patch" and patch_pts_w:
+            near_projs = [
+                (p - orig_w).dot(fz_w)
+                for p in patch_pts_w
+                if ((p - orig_w) - fz_w * (p - orig_w).dot(fz_w)).length <= patch_diag * 0.35
+            ]
+            if near_projs:
+                surf_z = max(near_projs)
+                if surf_z > 0.0:
+                    gizmo_orig_w = orig_w + fz_w * (surf_z + axis_thick * 0.8)
+        ax_x, mx = _make_oriented_bar("_BB_LodAxX", gizmo_orig_w, fx_w, axis_len, (1.0, 0.10, 0.10), axis_thick)
+        ax_y, my = _make_oriented_bar("_BB_LodAxY", gizmo_orig_w, fy_w, axis_len, (0.10, 0.95, 0.18), axis_thick)
+        ax_z, mz = _make_oriented_bar("_BB_LodAxZ", gizmo_orig_w, fz_w, axis_len, (0.16, 0.42, 1.0), axis_thick)
         for ao in (ax_x, ax_y, ax_z):
             scene.collection.objects.link(ao)
             temp_objs.append(ao)
         temp_mats.extend([mx, my, mz])
 
         # Include axis endpoints in patch framing corners so axes never clip
-        axis_pts = [orig_w, orig_w + fx_w * axis_len, orig_w + fy_w * axis_len, orig_w + fz_w * axis_len]
+        axis_pts = [gizmo_orig_w, gizmo_orig_w + fx_w * axis_len, gizmo_orig_w + fy_w * axis_len, gizmo_orig_w + fz_w * axis_len]
         frame_corners = patch_corners + axis_pts
 
         lights = _spawn_studio_rig(scene, whole_ctr, max(whole_diag, 0.25))

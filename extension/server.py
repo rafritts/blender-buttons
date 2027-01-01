@@ -85,9 +85,12 @@ def execute_command(command):
         result = {"error": f"{type(e).__name__}: {e}"}
 
     if is_mutating and isinstance(result, dict) and result.get("success"):
-        op_id = state.log_operation(tool, params, label)
-        result["op_id"] = op_id
-        state.push_undo_step(f"{op_id}: {label or tool}")
+        try:
+            op_id = state.log_operation(tool, params, label)
+            result["op_id"] = op_id
+            state.push_undo_step(f"{op_id}: {label or tool}")
+        except Exception as e:
+            result.setdefault("warning", f"post-op history/undo skipped: {type(e).__name__}: {e}")
 
     if tool not in state.NO_STATUS_TOOLS and isinstance(result, dict):
         try:
@@ -153,6 +156,8 @@ def handle_client(conn):
                         res["busy"] = False
                         state._last_ping_cache = dict(res)
                     result_box[0] = res
+            except Exception as e:
+                result_box[0] = {"error": f"{type(e).__name__}: {e}"}
             finally:
                 state._active_job = None
                 result_event.set()
@@ -160,9 +165,9 @@ def handle_client(conn):
 
         timeout = command.get("timeout") or 60
         state._request_queue.put(on_main_thread)
-        result_event.wait(timeout=timeout)
+        finished = result_event.wait(timeout=timeout)
 
-        if result_box[0] is None:
+        if not finished or result_box[0] is None:
             tool = command.get("tool")
             conn.sendall(
                 (
@@ -170,6 +175,8 @@ def handle_client(conn):
                         "error": (
                             f"'{tool}' timed out after {timeout}s. It may still be running "
                             "on Blender's main thread — do not blindly retry."
+                            if not finished
+                            else f"'{tool}' aborted unexpectedly on Blender's main thread."
                         )
                     }) + "\n"
                 ).encode()
@@ -208,20 +215,33 @@ def server_loop(sock=None):
         sock.bind(("localhost", state.PORT))
         sock.listen(5)
         sock.settimeout(1.0)
-    while state._running:
+    state._server_sock = sock
+    try:
+        while state._running:
+            try:
+                conn, _ = sock.accept()
+                threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+    finally:
         try:
-            conn, _ = sock.accept()
-            threading.Thread(target=handle_client, args=(conn,), daemon=True).start()
-        except socket.timeout:
-            continue
-    sock.close()
+            sock.close()
+        except Exception:
+            pass
+        if state._server_sock is sock:
+            state._server_sock = None
 
 
 def process_queue():
     while not state._request_queue.empty():
         try:
             fn = state._request_queue.get_nowait()
-            fn()
         except _queue.Empty:
             break
+        try:
+            fn()
+        except Exception as e:
+            print(f"[blender_buttons] queued callback error: {type(e).__name__}: {e}")
     return 0.05

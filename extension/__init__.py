@@ -11,6 +11,8 @@ from . import server, state, ui
 @persistent
 def _on_load_post(*_args):
     state.reset_history_state()
+    if state._running and not bpy.app.timers.is_registered(server.process_queue):
+        bpy.app.timers.register(server.process_queue, persistent=True)
 
 
 def register():
@@ -55,6 +57,12 @@ def register():
 
 def unregister():
     state._running = False
+    if state._server_sock is not None:
+        try:
+            state._server_sock.close()
+        except Exception:
+            pass
+        state._server_sock = None
     try:
         bpy.types.VIEW3D_MT_edit_mesh_context_menu.remove(ui._draw_save_as_handle)
     except Exception:

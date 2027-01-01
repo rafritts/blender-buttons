@@ -68,6 +68,10 @@ def _fmt_window(d: dict) -> str:
         lines.append("  faces:")
         for i in range(0, len(chunks), 4):
             lines.append("    " + "  ".join(chunks[i:i + 4]))
+    creases = d.get("creases") or []
+    if creases:
+        cstr = "  ".join(f"({c['edge'][0]},{c['edge'][1]}):{c['sharpness']}" for c in creases[:24])
+        lines.append(f"  creases ({len(creases)}): {cstr}")
     return "\n".join(lines)
 
 
@@ -114,6 +118,10 @@ def lod_tool(
     translate: tag(str, "[edit] JSON [dx,dy,dz] mm region translate.") = "",
     scale: tag(str, "[edit] JSON float or [sx,sy,sz] region scale about local origin.") = "",
     rotate_deg: tag(str, "[edit] JSON [rx,ry,rz] deg region rotation about local origin.") = "",
+    flatten: tag(str, "[edit] JSON bool/float/{verts,normal,offset_mm,center_mm,strength,side,facing} planar flatten.") = "",
+    crease_line: tag(str, "[edit] JSON dict or list of {points,radius_mm,depth_mm,pinch,normal,facing,profile} crease/ridge carve.") = "",
+    creases: tag(str, "[edit] JSON {'a,b': sharpness} or [[a,b,sharpness],...] semi-sharp Catmull-Clark edge creases.") = "",
+    crease_border: tag(float, "[edit] set semi-sharp edge crease weight along the window's border loop.") = None,
     smooth_iters: tag(int, "[edit] Laplacian relax passes inside the window.") = 0,
     pin_border: tag(bool, "[edit] keep border ring fixed during region ops/smoothing (default True).") = True,
     falloff: tag(str, "[edit] smooth (default) | none for region ops near border.") = "smooth",
@@ -259,12 +267,21 @@ def lod_tool(
             p["scale"] = _maybe_json(scale)
         if rotate_deg:
             p["rotate_deg"] = _maybe_json(rotate_deg)
+        if flatten:
+            p["flatten"] = _maybe_json(flatten)
+        if crease_line:
+            p["crease_line"] = _maybe_json(crease_line)
+        if creases:
+            p["creases"] = _maybe_json(creases)
+        if crease_border is not None:
+            p["crease_border"] = crease_border
         d = call_blender("lod_edit", p)
         if not d.get("success"):
             return d.get("error", pretty(d))
+        cr_s = f", creased {d['creased_edges']}e" if d.get("creased_edges") else ""
         return (
             f"✓ lod edit {d['window_id']} ({d['object']} @ L{d['level']} → L{d['propagated_to']}): "
-            f"moved {d['moved_verts']}v, max Δ={d['max_delta_mm']}mm "
+            f"moved {d['moved_verts']}v{cr_s}, max Δ={d['max_delta_mm']}mm "
             f"(disp L{d['display_level']}: {d['display_verts']}v/{d['display_faces']}f)"
         )
 
@@ -296,7 +313,9 @@ def lod_tool(
             return d.get("error", pretty(d))
         lvls = ", ".join(
             f"L{x['level']}({x['verts']}v/{x['faces']}f"
-            + (f", Δ={x['stored_deltas']}v)" if x.get("stored_deltas") else ")")
+            + (f", Δ={x['stored_deltas']}v" if x.get("stored_deltas") else "")
+            + (f", c={x['stored_creases']}e" if x.get("stored_creases") else "")
+            + ")"
             for x in d["levels"]
         )
         lines = [

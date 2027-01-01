@@ -141,8 +141,8 @@ print('WIRE_EXEC_OK')
     check("lod open over TCP", "lod w" in text_of(b) and "WireCube @ L0" in text_of(b), text_of(b))
     b = await call("lod", op="zoom", faces="0")
     check("lod zoom L0->L1 over TCP", "WireCube @ L1" in text_of(b), text_of(b))
-    b = await call("lod", op="edit", push="10.0")
-    check("lod edit L1 over TCP", "✓ lod edit" in text_of(b) and "→ L2" in text_of(b), text_of(b))
+    b = await call("lod", op="edit", push="10.0", crease_border=1.5)
+    check("lod edit L1 (push + crease_border) over TCP", "✓ lod edit" in text_of(b) and "→ L2" in text_of(b) and "creased" in text_of(b), text_of(b))
 
     print("== inspect turnaround (cage wireframe + inline MCP Image) ==")
     out_png = os.path.join(OUT_DIR, "_wire_ta_cage.png")
@@ -177,6 +177,18 @@ print('WIRE_EXEC_OK')
     check("file export glb succeeded", "✓ exported" in text_of(b) and os.path.isfile(glb), text_of(b))
     try:
         os.remove(glb)
+    except OSError:
+        pass
+
+    blend_tmp = os.path.join(OUT_DIR, "_wire_open_test.blend")
+    b = await call("file", op="save", path=_to_blender_path(blend_tmp))
+    check("file save blend over TCP", "✓ saved" in text_of(b) and os.path.isfile(blend_tmp), text_of(b))
+    b = await call("file", op="open", path=_to_blender_path(blend_tmp))
+    check("file open blend over TCP returns cleanly", "✓ opened" in text_of(b), text_of(b))
+    b = await call("lod", op="status", target="WireCube")
+    check("server stays responsive after file open + LOD persisted", "WireCube" in text_of(b) and "c=" in text_of(b), text_of(b))
+    try:
+        os.remove(blend_tmp)
     except OSError:
         pass
 

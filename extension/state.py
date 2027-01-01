@@ -20,6 +20,7 @@ PORT_MAX = 8785  # exclusive — 20 instance slots
 
 _request_queue = queue.Queue()
 _server_thread = None
+_server_sock = None
 _running = False
 _active_job = None         # {"tool": str, "label": str, "started_at": float} while busy on main thread
 _last_ping_cache = {}      # snapshot updated on idle pings so busy pings respond off-thread
@@ -357,6 +358,7 @@ NO_LOG_TOOLS = {
     "calibrate_assets",
     "render_to_file",
     "list_designs",
+    "open_design",
     "new_scene",
     "exec_script",
 }

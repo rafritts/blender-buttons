@@ -42,6 +42,12 @@ class BB_OT_StopServer(bpy.types.Operator):
 
     def execute(self, context):
         state._running = False
+        if state._server_sock is not None:
+            try:
+                state._server_sock.close()
+            except Exception:
+                pass
+            state._server_sock = None
         if bpy.app.timers.is_registered(server.process_queue):
             bpy.app.timers.unregister(server.process_queue)
         self.report({'INFO'}, "Server stopped")

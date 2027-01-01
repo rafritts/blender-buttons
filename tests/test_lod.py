@@ -284,6 +284,91 @@ check("bb.lod inside exec succeeded", ex.get("success") and "EXEC_LOD_VERTS" in 
 ru = run("undo_steps", steps=1)
 check("undo reverts exec bb.lod phase cleanly", ru.get("verified") is True and "ExecLOD" not in bpy.data.objects, ru)
 
+print("== 9. Sharpness primitives: semi-sharp creases, flatten, crease_line ==")
+reset_empty()
+run("lod_create_box", name="SharpCube", size_mm=[100.0, 100.0, 100.0], nx=1, ny=1, nz=1, levels=3, tag="box", on_floor=True)
+obj_sc = bpy.data.objects["SharpCube"]
+# On a 1x1x1 cube, smooth Catmull-Clark shrinks top Z to ~83.3mm; creasing top perimeter holds rim at ~100mm!
+run("lod_open", target="SharpCube", level=0, frame="object")
+d_sc0 = lod_mod._load_lod(obj_sc)
+ev_smooth = lod_mod._evaluate_pyramid(d_sc0)
+corner_smooth = float((ev_smooth["V"][3][:, 0] + ev_smooth["V"][3][:, 1] + ev_smooth["V"][3][:, 2]).max()) * 1000.0
+zmax_smooth = float(ev_smooth["V"][3][:, 2].max()) * 1000.0
+
+# Crease all L0 edges at z==100mm (top cap perimeter) with sharpness=2.5
+top_vids = {i for i, p in enumerate(d_sc0["v0"]) if p[2] > 0.095}
+top_edges = []
+for f in d_sc0["f0"]:
+    for c in range(len(f)):
+        a, b = f[c], f[(c + 1) % len(f)]
+        if a in top_vids and b in top_vids:
+            top_edges.append([min(a, b), max(a, b), 2.5])
+seen_e = set()
+uniq_top = []
+for a, b, s in top_edges:
+    if (a, b) not in seen_e:
+        seen_e.add((a, b))
+        uniq_top.append([a, b, s])
+ed_cr = run("lod_edit", creases=uniq_top)
+check("semi-sharp creases applied at L0", ed_cr.get("success") and ed_cr["creased_edges"] == len(uniq_top), ed_cr)
+d_sc1 = lod_mod._load_lod(obj_sc)
+ev_sharp = lod_mod._evaluate_pyramid(d_sc1)
+corner_sharp = float((ev_sharp["V"][3][:, 0] + ev_sharp["V"][3][:, 1] + ev_sharp["V"][3][:, 2]).max()) * 1000.0
+zmax_sharp = float(ev_sharp["V"][3][:, 2].max()) * 1000.0
+check("creased top rim stays crisp at 100mm vs rounded smooth subsurf",
+      zmax_sharp > zmax_smooth + 5.0 and zmax_sharp > 99.5 and corner_sharp > corner_smooth + 25.0,
+      (zmax_smooth, zmax_sharp, corner_smooth, corner_sharp))
+
+# Test flatten on bumpy L2 patch + crease_border
+run("lod_create_box", name="SculptSlab", size_mm=[80.0, 80.0, 20.0], nx=2, ny=2, nz=1, levels=2, tag="slab", on_floor=True)
+obj_sl = bpy.data.objects["SculptSlab"]
+obj_sl.location.x = 0.25
+bpy.context.view_layer.update()
+d_sl = lod_mod._load_lod(obj_sl)
+v0_sl = np.array(d_sl["v0"])
+top_f_l0 = [fi for fi, f in enumerate(d_sl["f0"]) if v0_sl[f, 2].mean() > 0.018]
+run("lod_tag", target="SculptSlab", name="top_face", level=0, faces=",".join(str(x) for x in top_f_l0))
+w_top2 = run("lod_open", target="SculptSlab", level=2, region="top_face")
+# Push interior up unevenly, then flatten with falloff="none" for exact planar collapse!
+push_map = {str(v["id"]): (4.0 if (v["id"] % 2 == 0) else -2.0) for v in w_top2["verts"] if not v["border"]}
+run("lod_edit", push=push_map)
+w_bumpy = run("lod_read")
+z_spread_before = max(v["pos_mm"][2] for v in w_bumpy["verts"] if not v["border"]) - min(v["pos_mm"][2] for v in w_bumpy["verts"] if not v["border"])
+ed_fl = run("lod_edit", flatten={"normal": [0, 0, 1], "strength": 1.0}, falloff="none", crease_border=1.5)
+check("flatten + crease_border succeeded", ed_fl.get("success") and ed_fl["creased_edges"] > 0, ed_fl)
+w_flat = run("lod_read")
+z_spread_after = max(v["pos_mm"][2] for v in w_flat["verts"] if not v["border"]) - min(v["pos_mm"][2] for v in w_flat["verts"] if not v["border"])
+check("flatten collapsed interior Z spread cleanly (< 0.1mm)", z_spread_after < 0.1 and z_spread_after < z_spread_before * 0.05, (z_spread_before, z_spread_after))
+
+# Test crease_line carving with facing guard on full slab (should carve +Z top without touching -Z bottom!)
+w_all2 = run("lod_open", target="SculptSlab", level=2, frame="object")
+z_bot_before = [v["pos_mm"][2] for v in w_all2["verts"] if v["normal"][2] < -0.5]
+ed_cl = run(
+    "lod_edit",
+    crease_line={
+        "points": [[-25.0, 0.0, 20.0], [25.0, 0.0, 20.0]],
+        "radius_mm": 18.0,
+        "depth_mm": -4.0,
+        "pinch": 0.45,
+        "facing": [0.0, 0.0, 1.0],
+        "profile": "sharp",
+    },
+)
+check("crease_line carved top groove cleanly", ed_cl.get("success") and ed_cl["moved_verts"] > 0, ed_cl)
+w_all2_after = run("lod_read")
+z_bot_after = [v["pos_mm"][2] for v in w_all2_after["verts"] if v["normal"][2] < -0.5]
+max_bot_drift = max(abs(a - b) for a, b in zip(z_bot_before, z_bot_after))
+check("crease_line facing guard did NOT bleed through to -Z bottom", max_bot_drift < 0.05, max_bot_drift)
+vr_sl = run("validate_run", targets="SculptSlab")
+check("SculptSlab remains watertight manifold after flatten + crease_line + creases", vr_sl.get("passed") is True, vr_sl)
+
+# Verify creases persist across .blend save/reopen
+blend_cr = os.path.join(OUT_DIR, "lod_creases.blend")
+run("save_design", path=blend_cr)
+run("open_design", path=blend_cr)
+st_sc = run("lod_status", target="SharpCube")
+check("creases survived .blend save/reopen", st_sc.get("success") and (st_sc["levels"][0].get("stored_creases") or 0) == len(uniq_top), st_sc)
+
 print(f"\nLOD E2E SUMMARY: {passed} passed, {len(failures)} failed")
 if failures:
     for lbl, det in failures:

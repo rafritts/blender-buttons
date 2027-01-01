@@ -184,7 +184,7 @@ def _compile_level_topo(n_v, faces, prev_root_faces):
     child_faces_arr = np.array(child_faces, dtype=np.int32) if child_faces else np.zeros((0, 4), dtype=np.int32)
 
     # Child-level unique edges & deterministic tangent ref neighbor
-    c_ref_nbr, c_edges_arr = _build_frame_topology(total_v, child_faces)
+    c_ref_nbr, c_edges_arr, c_edge_to_idx = _build_frame_topology(total_v, child_faces)
 
     return {
         "n_v_in": n_v,
@@ -194,6 +194,9 @@ def _compile_level_topo(n_v, faces, prev_root_faces):
         "faces_in": faces,
         "faces_in_arr": faces_in_arr,
         "ev_arr": ev_arr,
+        "edge_to_idx_in": edge_to_idx,
+        "is_bnd_v_in": [bool(v_bnd_nbrs[vi]) for vi in range(n_v)],
+        "int_e_set": set(int_e_idx),
         "int_e_idx": np.array(int_e_idx, dtype=np.int32),
         "int_e_f0": np.array(int_e_f0, dtype=np.int32),
         "int_e_f1": np.array(int_e_f1, dtype=np.int32),
@@ -210,6 +213,7 @@ def _compile_level_topo(n_v, faces, prev_root_faces):
         "root_faces": root_faces,
         "ref_nbr": c_ref_nbr,
         "edges_arr": c_edges_arr,
+        "edge_to_idx": c_edge_to_idx,
     }
 
 
@@ -234,7 +238,7 @@ def _build_frame_topology(n_v, faces):
         if ref_nbr[i] == -1:
             ref_nbr[i] = i
     edges_arr = np.array(edges, dtype=np.int32) if edges else np.zeros((0, 2), dtype=np.int32)
-    return ref_nbr, edges_arr
+    return ref_nbr, edges_arr, edge_set
 
 
 def _get_pyramid_topo(n_v0, f0, max_level):
@@ -245,7 +249,7 @@ def _get_pyramid_topo(n_v0, f0, max_level):
         return cached
 
     l0_faces = [tuple(int(x) for x in f) for f in f0]
-    ref0, edges0 = _build_frame_topology(n_v0, l0_faces)
+    ref0, edges0, edge_to_idx0 = _build_frame_topology(n_v0, l0_faces)
     all_q0 = all(len(f) == 4 for f in l0_faces)
     levels = [{
         "n_v": n_v0,
@@ -255,6 +259,7 @@ def _get_pyramid_topo(n_v0, f0, max_level):
         "root_faces": list(range(len(l0_faces))),
         "ref_nbr": ref0,
         "edges_arr": edges0,
+        "edge_to_idx": edge_to_idx0,
     }]
 
     cur_nv = n_v0
@@ -274,8 +279,19 @@ def _get_pyramid_topo(n_v0, f0, max_level):
     return levels
 
 
-def _subdivide_positions(V_prev, step):
-    """Compute smooth Catmull-Clark positions V_hat at level k from V_{k-1}."""
+def _parse_edge_key(k):
+    """Normalize an edge key ('a,b' or (a,b)) into sorted (lo, hi) int tuple."""
+    if isinstance(k, (tuple, list)):
+        a, b = int(k[0]), int(k[1])
+    else:
+        parts = str(k).replace("-", ",").split(",")
+        a, b = int(parts[0].strip()), int(parts[1].strip())
+    return (a, b) if a < b else (b, a)
+
+
+def _subdivide_positions(V_prev, step, active_creases=None):
+    """Compute Catmull-Clark positions V_hat at level k from V_{k-1}, with
+    DeRose-Kass-Truong (Pixar/OpenSubdiv) semi-sharp edge creasing."""
     n_v = step["n_v_in"]
     n_e = step["n_e_in"]
     n_f = step["n_f_in"]
@@ -301,12 +317,45 @@ def _subdivide_positions(V_prev, step):
     if len(be):
         EP[be] = 0.5 * (V_prev[ev[be, 0]] + V_prev[ev[be, 1]])
 
-    # Updated original vertices
+    # Updated original vertices (smooth rule)
     VP = np.zeros((n_v, 3), dtype=np.float64)
     if len(step["vp_v_dst"]):
         np.add.at(VP, step["vp_v_dst"], step["vp_v_w"][:, None] * V_prev[step["vp_v_src"]])
     if len(step["vp_f_dst"]):
         np.add.at(VP, step["vp_f_dst"], step["vp_f_w"][:, None] * FP[step["vp_f_src"]])
+
+    # Semi-sharp Catmull-Clark crease rules (sparse: zero cost when no creases)
+    if active_creases:
+        e2i = step["edge_to_idx_in"]
+        int_e_set = step["int_e_set"]
+        is_bnd_v = step["is_bnd_v_in"]
+        v_creases = {}  # vi -> list of (neighbor_vi, sharpness)
+        for (a, b), sharp in active_creases.items():
+            s = float(sharp)
+            if s <= 1e-6:
+                continue
+            ei = e2i.get((a, b))
+            if ei is None:
+                continue
+            w = 1.0 if s >= 1.0 else s
+            if ei in int_e_set:
+                ep_sharp = 0.5 * (V_prev[a] + V_prev[b])
+                EP[ei] = (1.0 - w) * EP[ei] + w * ep_sharp
+            v_creases.setdefault(a, []).append((b, s))
+            v_creases.setdefault(b, []).append((a, s))
+
+        for vi, inc in v_creases.items():
+            if is_bnd_v[vi]:
+                continue
+            k = len(inc)
+            if k == 2:
+                (u1, s1), (u2, s2) = inc
+                w = min(1.0, 0.5 * (s1 + s2))
+                vp_crease = 0.75 * V_prev[vi] + 0.125 * V_prev[u1] + 0.125 * V_prev[u2]
+                VP[vi] = (1.0 - w) * VP[vi] + w * vp_crease
+            elif k >= 3:
+                w = min(1.0, sum(sj for _, sj in inc) / k)
+                VP[vi] = (1.0 - w) * VP[vi] + w * V_prev[vi]
 
     return np.vstack((VP, EP, FP))
 
@@ -383,14 +432,26 @@ def _compute_tangent_frames(V, topo):
     return T1, T2, N, scale
 
 
+def _load_level_creases(data, lvl):
+    """Return dict {(lo, hi): sharpness} of explicitly authored creases at `lvl`."""
+    raw = (data.get("creases") or {}).get(str(lvl)) or {}
+    out = {}
+    for k_str, val in raw.items():
+        s = float(val)
+        if s > 1e-6:
+            out[_parse_edge_key(k_str)] = s
+    return out
+
+
 def _evaluate_pyramid(data):
-    """Evaluate all LOD levels [0..max_level].
+    """Evaluate all LOD levels [0..max_level] with semi-sharp creases & tangent-space deltas.
 
     Returns dict:
       topo: list of topology dicts per level
-      V_base: list of smooth parent-subdivided positions (None at L0)
+      V_base: list of parent-subdivided positions (None at L0)
       V: list of final positions (with tangent-space deltas applied) per level
       frames: list of (T1, T2, N, scale) on V_base (None at L0)
+      effective_creases: list of {(a,b): sharpness} active at each level
     """
     v0 = np.array(data["v0"], dtype=np.float64)
     f0 = data["f0"]
@@ -402,9 +463,12 @@ def _evaluate_pyramid(data):
     V_list = [v0]
     frames = [None]
 
+    cur_creases = _load_level_creases(data, 0)
+    effective_creases = [cur_creases]
+
     for lvl in range(1, max_level + 1):
         step = topos[lvl]
-        v_hat = _subdivide_positions(V_list[lvl - 1], step)
+        v_hat = _subdivide_positions(V_list[lvl - 1], step, active_creases=cur_creases)
         T1, T2, N, scale = _compute_tangent_frames(v_hat, step)
         v_cur = v_hat.copy()
 
@@ -418,11 +482,35 @@ def _evaluate_pyramid(data):
                     s = scale[vi]
                     v_cur[vi] = v_hat[vi] + s * (du * T1[vi] + dv * T2[vi] + dn * N[vi])
 
+        # Propagate remaining crease sharpness (s - 1.0) to child sub-edges, merged with authored creases at `lvl`
+        nxt_creases = {}
+        if cur_creases:
+            e2i = step["edge_to_idx_in"]
+            n_v_in = step["n_v_in"]
+            for (a, b), s in cur_creases.items():
+                if s > 1.0 + 1e-6:
+                    ei = e2i.get((a, b))
+                    if ei is not None:
+                        ep = n_v_in + ei
+                        rem = s - 1.0
+                        nxt_creases[(a, ep)] = max(nxt_creases.get((a, ep), 0.0), rem)
+                        nxt_creases[(b, ep)] = max(nxt_creases.get((b, ep), 0.0), rem)
+        for ek, sval in _load_level_creases(data, lvl).items():
+            nxt_creases[ek] = max(nxt_creases.get(ek, 0.0), sval)
+        cur_creases = nxt_creases
+        effective_creases.append(cur_creases)
+
         V_base.append(v_hat)
         V_list.append(v_cur)
         frames.append((T1, T2, N, scale))
 
-    return {"topo": topos, "V_base": V_base, "V": V_list, "frames": frames}
+    return {
+        "topo": topos,
+        "V_base": V_base,
+        "V": V_list,
+        "frames": frames,
+        "effective_creases": effective_creases,
+    }
 
 
 # ── Persistence & Blender Mesh Sync ──────────────────────────────────────────
@@ -1171,6 +1259,7 @@ def lod_branch(params):
     data["v0"] = new_v0
     data["f0"] = new_f0
     data["deltas"] = {}
+    data["creases"] = {}
     data["tags"] = {"0": new_tags_l0}
     eval_res = _sync_blender_mesh(obj, data)
     level_stats = [
@@ -1440,6 +1529,15 @@ def _build_window_payload(obj, data, eval_res, win, include_faces=True, vert_lim
             f"Consider inspecting at L{max(0, lvl-1)} or narrowing to a smaller face subset."
         )
 
+    # Active creases touching vertices inside this window
+    win_vset_pay = set(win_verts)
+    eff_c = eval_res["effective_creases"][lvl]
+    creases_out = [
+        {"edge": [int(a), int(b)], "sharpness": round(float(s), 3)}
+        for (a, b), s in sorted(eff_c.items())
+        if a in win_vset_pay and b in win_vset_pay and s > 1e-4
+    ]
+
     return {
         "success": True,
         "window_id": win["id"],
@@ -1474,6 +1572,7 @@ def _build_window_payload(obj, data, eval_res, win, include_faces=True, vert_lim
         },
         "verts": verts_out,
         "faces": faces_out,
+        "creases": creases_out,
     }
 
 
@@ -1667,21 +1766,52 @@ def lod_read(params=None):
     return _build_window_payload(obj, data, eval_res, win)
 
 
+def _closest_point_on_polyline(pt, poly):
+    """Return (dist, closest_pt) from 3D point `pt` to polyline `poly` (N x 3)."""
+    if len(poly) == 1:
+        cp = poly[0]
+        return float(np.linalg.norm(pt - cp)), cp
+    best_d2 = float("inf")
+    best_cp = poly[0]
+    for i in range(len(poly) - 1):
+        a = poly[i]
+        b = poly[i + 1]
+        ab = b - a
+        ab2 = float(np.dot(ab, ab))
+        t = 0.0 if ab2 < 1e-12 else max(0.0, min(1.0, float(np.dot(pt - a, ab)) / ab2))
+        cp = a + t * ab
+        d2 = float(np.dot(pt - cp, pt - cp))
+        if d2 < best_d2:
+            best_d2 = d2
+            best_cp = cp
+    return math.sqrt(best_d2), best_cp
+
+
 def lod_edit(params):
-    """Edit vertices inside an open LOD window in its derived local frame (mm).
+    """Edit vertices and sharpness inside an open LOD window in its derived local frame (mm).
 
     Supported modes (composable in one call):
-      - `set`:       {vid: [x, y, z]} exact local-frame positions in mm
-      - `delta`:     {vid: [dx, dy, dz]} relative local-frame offsets in mm
-      - `push`:      {vid: dist_mm} (or scalar float applied to all interior verts)
-                     along each vertex's outward surface normal
-      - `translate`: [dx, dy, dz] mm applied across window (weighted by border falloff)
-      - `scale`:     [sx, sy, sz] or float about local origin (weighted by border falloff)
-      - `rotate_deg`:[rx, ry, rz] deg about local origin (weighted by border falloff)
-      - `smooth_iters`: int Laplacian relax passes inside the window (border pinned)
-      - `pin_border`: bool (default True for region-wide ops; explicit vid edits honor exact vids)
-      - `falloff`:   "smooth" (default) | "none" — ramps region-wide transforms across rings near border
-      - `mirror_x`:  bool (default False) — mirror edited local positions across object X=0
+      - `set`:           {vid: [x, y, z]} exact local-frame positions in mm
+      - `delta`:         {vid: [dx, dy, dz]} relative local-frame offsets in mm
+      - `push`:          {vid: dist_mm} (or scalar float applied to all interior verts)
+                         along each vertex's outward surface normal
+      - `translate`:     [dx, dy, dz] mm applied across window (weighted by border falloff)
+      - `scale`:         [sx, sy, sz] or float about local origin (weighted by border falloff)
+      - `rotate_deg`:    [rx, ry, rz] deg about local origin (weighted by border falloff)
+      - `flatten`:       bool | float | {"verts": [...], "normal": [nx,ny,nz], "offset_mm": float,
+                         "center_mm": [x,y,z], "strength": 0..1, "side": "both"|"above"|"below"}
+                         planar flattening / scraping in window local mm frame
+      - `crease_line`:   dict or list of dicts: {"points": [[x,y,z],...], "radius_mm": float,
+                         "depth_mm": float (<0 carve valley, >0 raise ridge), "pinch": -0.8..0.8,
+                         "normal": [nx,ny,nz] (opt), "facing": [nx,ny,nz] (opt),
+                         "facing_min": float, "profile": "smooth"|"sharp"}
+      - `smooth_iters`:  int Laplacian relax passes inside the window (border pinned)
+      - `creases`:       {"v1,v2": sharpness} or [[v1, v2, sharpness], ...] semi-sharp
+                         Catmull-Clark edge crease weights at this LOD (0 removes crease)
+      - `crease_border`: float sharpness along the window's border loop edges (e.g. nail bed)
+      - `pin_border`:    bool (default True for region-wide ops; explicit vid edits honor exact vids)
+      - `falloff`:       "smooth" (default) | "none" — ramps region-wide transforms across rings near border
+      - `mirror_x`:      bool (default False) — mirror edited local positions across object X=0
 
     Automatically projects updates into tangent-space deltas at this LOD level and
     propagates ("follows along") through all finer LODs up to display_level.
@@ -1802,7 +1932,151 @@ def lod_edit(params):
             local_mm[vi] = np.array([float(x) for x in v], dtype=np.float64)
             edited_vids.add(vi)
 
-    # 5. Optional Laplacian smooth passes inside window (always pins border if present)
+    # 5. Planar flatten / scrape in local mm frame
+    flatten_spec = params.get("flatten")
+    if flatten_spec is not None and flatten_spec is not False:
+        if isinstance(flatten_spec, bool):
+            f_cfg = {"strength": 0.85}
+        elif isinstance(flatten_spec, (int, float)):
+            f_cfg = {"strength": float(flatten_spec)}
+        elif isinstance(flatten_spec, dict):
+            f_cfg = flatten_spec
+        else:
+            return {"error": "`flatten` must be bool, float, or dict"}
+
+        explicit_vids = f_cfg.get("verts")
+        if explicit_vids is not None:
+            cand_vids = [int(x) for x in _parse_int_list(explicit_vids)]
+            bad_fv = [vi for vi in cand_vids if vi not in win_vset]
+            if bad_fv:
+                return {"error": f"flatten verts not in window {win['id']}: {bad_fv[:8]}"}
+            use_reg_w = False
+        else:
+            cand_vids = [vi for vi in win_verts if (not pin_border or vi not in border_set)]
+            if not cand_vids:
+                cand_vids = list(win_verts)
+            use_reg_w = True
+
+        # Optional facing filter so flatten can target only dorsal (+Z) or palmar (-Z) faces
+        facing_vec = f_cfg.get("facing")
+        facing_min = float(f_cfg.get("facing_min", 0.25))
+        if facing_vec is not None:
+            fv_n = np.array([float(x) for x in facing_vec], dtype=np.float64)
+            fv_n /= max(float(np.linalg.norm(fv_n)), 1e-12)
+            cand_vids = [vi for vi in cand_vids if float(np.dot(local_nrm[vi], fv_n)) >= facing_min]
+
+        if cand_vids:
+            pts_f = np.array([local_mm[vi] for vi in cand_vids], dtype=np.float64)
+            if f_cfg.get("normal") is not None:
+                n_pl = np.array([float(x) for x in f_cfg["normal"]], dtype=np.float64)
+                n_pl /= max(float(np.linalg.norm(n_pl)), 1e-12)
+            else:
+                if len(pts_f) >= 3:
+                    ctr_f = pts_f.mean(axis=0)
+                    cov_f = (pts_f - ctr_f).T @ (pts_f - ctr_f)
+                    _ev, evecs = np.linalg.eigh(cov_f)
+                    n_pl = evecs[:, 0]
+                    mean_n = np.mean([local_nrm[vi] for vi in cand_vids], axis=0)
+                    if float(np.dot(n_pl, mean_n)) < 0.0:
+                        n_pl = -n_pl
+                    n_pl /= max(float(np.linalg.norm(n_pl)), 1e-12)
+                else:
+                    n_pl = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+            if f_cfg.get("offset_mm") is not None:
+                d_pl = float(f_cfg["offset_mm"])
+            elif f_cfg.get("center_mm") is not None:
+                c_pl = np.array([float(x) for x in f_cfg["center_mm"]], dtype=np.float64)
+                d_pl = float(np.dot(c_pl, n_pl))
+            else:
+                d_pl = float(np.mean(pts_f @ n_pl))
+
+            strength = max(0.0, min(1.0, float(f_cfg.get("strength", 0.85))))
+            side = str(f_cfg.get("side", "both")).lower().strip()
+            for vi in cand_vids:
+                w = (_region_weight(vi) if use_reg_w else 1.0) * strength
+                if w <= 0.0:
+                    continue
+                signed = float(np.dot(local_mm[vi], n_pl)) - d_pl
+                if side == "above" and signed <= 0.0:
+                    continue
+                if side == "below" and signed >= 0.0:
+                    continue
+                local_mm[vi] = local_mm[vi] - (w * signed) * n_pl
+                edited_vids.add(vi)
+
+    # 6. Crease / ridge polyline carving + lateral pinch in local mm frame
+    crease_lines = params.get("crease_line")
+    if crease_lines is not None:
+        if isinstance(crease_lines, dict):
+            cl_list = [crease_lines]
+        elif isinstance(crease_lines, list):
+            cl_list = crease_lines
+        else:
+            return {"error": "`crease_line` must be a dict or list of dicts"}
+
+        for spec in cl_list:
+            pts_raw = spec.get("points") or []
+            if not pts_raw:
+                return {"error": "crease_line requires non-empty `points` (list of [x,y,z] mm)"}
+            poly = np.array([[float(c) for c in pt] for pt in pts_raw], dtype=np.float64)
+            radius = max(1e-3, float(spec.get("radius_mm", 6.0)))
+            depth = float(spec.get("depth_mm", -2.0))
+            pinch = max(-0.85, min(0.85, float(spec.get("pinch", 0.35))))
+            profile = str(spec.get("profile", "smooth")).lower().strip()
+
+            n_override = spec.get("normal")
+            if n_override is not None:
+                n_dir = np.array([float(x) for x in n_override], dtype=np.float64)
+                n_dir /= max(float(np.linalg.norm(n_dir)), 1e-12)
+            else:
+                n_dir = None
+
+            facing_raw = spec.get("facing")
+            if facing_raw is not None:
+                f_dir = np.array([float(x) for x in facing_raw], dtype=np.float64)
+                f_dir /= max(float(np.linalg.norm(f_dir)), 1e-12)
+                f_min = float(spec.get("facing_min", 0.2))
+            elif n_dir is not None:
+                f_dir = n_dir
+                f_min = float(spec.get("facing_min", 0.15))
+            else:
+                f_dir = None
+                f_min = -1.0
+
+            # Optional explicit vertex subset
+            cl_vids = win_verts
+            cl_use_rw = True
+            if spec.get("verts") is not None:
+                cl_vids = [int(x) for x in _parse_int_list(spec["verts"]) if int(x) in win_vset]
+                cl_use_rw = False
+
+            for vi in cl_vids:
+                rw = _region_weight(vi) if cl_use_rw else 1.0
+                if rw <= 0.0:
+                    continue
+                if f_dir is not None and float(np.dot(local_nrm[vi], f_dir)) < f_min:
+                    continue
+                p = local_mm[vi]
+                dist, cp = _closest_point_on_polyline(p, poly)
+                if dist >= radius:
+                    continue
+                u = dist / radius
+                if profile == "sharp":
+                    fall = (1.0 - u) ** 2
+                else:
+                    fall = (1.0 - u * u) ** 2
+                w = rw * fall
+
+                disp_n = n_dir if n_dir is not None else local_nrm[vi]
+                # Tangential pinch vector toward closest point on polyline (projected perpendicular to disp_n)
+                to_line = cp - p
+                to_line_tan = to_line - float(np.dot(to_line, disp_n)) * disp_n
+                p_new = p + (depth * w) * disp_n + (pinch * w) * to_line_tan
+                local_mm[vi] = p_new
+                edited_vids.add(vi)
+
+    # 7. Optional Laplacian smooth passes inside window (always pins border if present)
     smooth_iters = max(0, int(params.get("smooth_iters", 0)))
     smooth_factor = float(params.get("smooth_factor", 0.5))
     if smooth_iters > 0:
@@ -1829,12 +2103,60 @@ def lod_edit(params):
                 local_mm[vi] = p
                 edited_vids.add(vi)
 
-    if not edited_vids:
-        return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, or smooth_iters)"}
+    # 8. Semi-sharp Catmull-Clark edge crease edits (`creases` and/or `crease_border`)
+    creases_param = params.get("creases")
+    crease_border = params.get("crease_border")
+    creased_count = 0
+    if creases_param is not None or crease_border is not None:
+        edge_to_idx = topo.get("edge_to_idx") or {}
+        lvl_creases = data.setdefault("creases", {}).setdefault(str(lvl), {})
+
+        if crease_border is not None:
+            cb_val = max(0.0, float(crease_border))
+            for fi in win["faces"]:
+                f = topo["faces"][fi]
+                m = len(f)
+                for c in range(m):
+                    a, b = int(f[c]), int(f[(c + 1) % m])
+                    if a in border_set and b in border_set:
+                        ek = (a, b) if a < b else (b, a)
+                        if ek in edge_to_idx:
+                            ks = f"{ek[0]},{ek[1]}"
+                            if cb_val <= 1e-6:
+                                lvl_creases.pop(ks, None)
+                            else:
+                                lvl_creases[ks] = round(cb_val, 4)
+                            creased_count += 1
+
+        if creases_param is not None:
+            pairs = []
+            if isinstance(creases_param, dict):
+                for k, v in creases_param.items():
+                    pairs.append((_parse_edge_key(k), float(v)))
+            elif isinstance(creases_param, list):
+                for item in creases_param:
+                    pairs.append((_parse_edge_key((item[0], item[1])), float(item[2])))
+            else:
+                return {"error": "`creases` must be a dict {'a,b': sharpness} or list [[a, b, sharpness], ...]"}
+
+            for (a, b), sval in pairs:
+                if a not in win_vset or b not in win_vset:
+                    return {"error": f"Edge ({a},{b}) is not inside open window {win['id']}"}
+                if (a, b) not in edge_to_idx:
+                    return {"error": f"Edge ({a},{b}) does not exist at L{lvl}"}
+                ks = f"{a},{b}"
+                if sval <= 1e-6:
+                    lvl_creases.pop(ks, None)
+                else:
+                    lvl_creases[ks] = round(float(sval), 4)
+                creased_count += 1
+
+    if not edited_vids and creased_count == 0:
+        return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, flatten, crease_line, smooth_iters, creases, or crease_border)"}
 
     # Convert edited window verts back to object space
     for vi in edited_vids:
-        V_cur[vi] = _from_local_mm(local_mm[vi:vi + 1] if False else np.array([local_mm[vi]]), frame)[0]
+        V_cur[vi] = _from_local_mm(np.array([local_mm[vi]]), frame)[0]
 
     # Optional object-space mirror across X=0
     if bool(params.get("mirror_x", False)):
@@ -1853,30 +2175,31 @@ def lod_edit(params):
 
     # Commit back into LOD representation (L0 v0 directly, or L>=1 tangent-frame deltas!)
     max_move_mm = 0.0
-    if lvl == 0:
-        for vi in edited_vids:
-            d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
-            if d_mm > max_move_mm:
-                max_move_mm = d_mm
-            data["v0"][vi] = [round(float(V_cur[vi, 0]), 6), round(float(V_cur[vi, 1]), 6), round(float(V_cur[vi, 2]), 6)]
-    else:
-        v_hat = eval_res["V_base"][lvl]
-        T1, T2, N_f, scale_f = eval_res["frames"][lvl]
-        lvl_key = str(lvl)
-        lvl_deltas = data.setdefault("deltas", {}).setdefault(lvl_key, {})
-        for vi in edited_vids:
-            d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
-            if d_mm > max_move_mm:
-                max_move_mm = d_mm
-            diff = V_cur[vi] - v_hat[vi]
-            s = float(scale_f[vi])
-            du = float(np.dot(diff, T1[vi])) / s
-            dv = float(np.dot(diff, T2[vi])) / s
-            dn = float(np.dot(diff, N_f[vi])) / s
-            if abs(du) + abs(dv) + abs(dn) < 1e-8:
-                lvl_deltas.pop(str(vi), None)
-            else:
-                lvl_deltas[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
+    if edited_vids:
+        if lvl == 0:
+            for vi in edited_vids:
+                d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
+                if d_mm > max_move_mm:
+                    max_move_mm = d_mm
+                data["v0"][vi] = [round(float(V_cur[vi, 0]), 6), round(float(V_cur[vi, 1]), 6), round(float(V_cur[vi, 2]), 6)]
+        else:
+            v_hat = eval_res["V_base"][lvl]
+            T1, T2, N_f, scale_f = eval_res["frames"][lvl]
+            lvl_key = str(lvl)
+            lvl_deltas = data.setdefault("deltas", {}).setdefault(lvl_key, {})
+            for vi in edited_vids:
+                d_mm = float(np.linalg.norm(V_cur[vi] - V_before[vi])) * 1000.0
+                if d_mm > max_move_mm:
+                    max_move_mm = d_mm
+                diff = V_cur[vi] - v_hat[vi]
+                s = float(scale_f[vi])
+                du = float(np.dot(diff, T1[vi])) / s
+                dv = float(np.dot(diff, T2[vi])) / s
+                dn = float(np.dot(diff, N_f[vi])) / s
+                if abs(du) + abs(dv) + abs(dn) < 1e-8:
+                    lvl_deltas.pop(str(vi), None)
+                else:
+                    lvl_deltas[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
 
     new_eval = _sync_blender_mesh(obj, data)
     dl = int(data["display_level"])
@@ -1888,6 +2211,7 @@ def lod_edit(params):
         "propagated_to": int(data["max_level"]),
         "display_level": dl,
         "moved_verts": len(edited_vids),
+        "creased_edges": creased_count,
         "max_delta_mm": round(max_move_mm, 2),
         "display_verts": len(new_eval["V"][dl]),
         "display_faces": len(new_eval["topo"][dl]["faces"]),
@@ -1896,7 +2220,7 @@ def lod_edit(params):
 
 
 def lod_status(params=None):
-    """Report LOD pyramid summary, regions/tags, stored deltas, and open window stack."""
+    """Report LOD pyramid summary, regions/tags, stored deltas, creases, and open window stack."""
     params = params or {}
     obj, err = _resolve_obj(params.get("target"))
     if err:
@@ -1909,11 +2233,13 @@ def lod_status(params=None):
     levels = []
     for i in range(max_level + 1):
         nd = len((data.get("deltas") or {}).get(str(i), {})) if i > 0 else len(data["v0"])
+        nc = len((data.get("creases") or {}).get(str(i), {}))
         levels.append({
             "level": i,
             "verts": len(eval_res["V"][i]),
             "faces": len(eval_res["topo"][i]["faces"]),
             "stored_deltas": nd if i > 0 else None,
+            "stored_creases": nc if nc > 0 else None,
         })
     stack_info = [
         {"id": wid, "object": _WINDOWS[wid]["object"], "level": _WINDOWS[wid]["level"], "scope": _WINDOWS[wid]["scope"], "verts": len(_WINDOWS[wid]["verts"])}

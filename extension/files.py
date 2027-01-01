@@ -54,8 +54,13 @@ def open_design(params):
     path = _resolve_blend_path(name)
     if not os.path.isfile(path):
         return {"error": f"no design at {path}"}
-    bpy.ops.wm.open_mainfile(filepath=path)
-    return {"success": True, "opened": path}
+    load_ui = bool(params.get("load_ui", False))
+    bpy.ops.wm.open_mainfile(filepath=path, load_ui=load_ui)
+    from . import server, state
+    state.reset_history_state()
+    if state._running and not bpy.app.timers.is_registered(server.process_queue):
+        bpy.app.timers.register(server.process_queue, persistent=True)
+    return {"success": True, "opened": path, "load_ui": load_ui}
 
 
 def list_designs(params=None):
