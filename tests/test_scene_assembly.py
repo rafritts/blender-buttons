@@ -260,7 +260,7 @@ srv_t.start()
 state._active_job = {"tool": "import_asset", "label": "heavy_usd", "started_at": time.time() - 4.2}
 try:
     t0 = time.perf_counter()
-    with socket.create_connection(("localhost", state.PORT), timeout=1.0) as cs:
+    with socket.create_connection(("127.0.0.1", state.PORT), timeout=1.0) as cs:
         cs.sendall((json.dumps({"tool": "ping", "params": {}}) + "\n").encode())
         raw = b""
         while b"\n" not in raw:
