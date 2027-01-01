@@ -131,7 +131,13 @@ def lod_tool(
     from_selection: tag(bool, "[open] open window mapped from live Blender Edit/mesh selection.") = False,
     x_range_mm: tag(str, "[open] optional JSON [xmin, xmax] object-mm spatial face filter.") = "",
     y_range_mm: tag(str, "[open] optional JSON [ymin, ymax] object-mm spatial face filter.") = "",
-    z_range_mm: tag(str, "[open] optional JSON [zmin, zmax] object-mm spatial face filter.") = "",
+    z_range_mm: tag(str, "[open/extract_shell] optional JSON [zmin, zmax] object-mm spatial face filter.") = "",
+    plane_range: tag(str, "[open/extract_shell] optional JSON {origin_mm, axis, range_mm:[d0,d1]} oriented slice filter.") = "",
+    pivot: tag(str, "[edit] optional 'pin:<name>' or JSON [x,y,z] mm custom pivot for scale/rotate_deg.") = "",
+    blend_radius_mm: tag(float, "[edit] smooth organic joint-blend radius in mm around `pivot`.") = 0.0,
+    propagate_to: tag(str, "[edit] comma-list/globs of linked soft meshes (e.g. 'Hair_*,Outfit_*') to follow this edit.") = "",
+    rigid_follow: tag(str, "[edit] comma-list/globs of rigid meshes (e.g. 'Eyeball_*,Hair_Clip_*') to follow rigidly.") = "",
+    follow_radius_mm: tag(float, "[edit] influence radius in mm for `propagate_to` / `rigid_follow` (default 85).") = 85.0,
     around_mm: tag(str, "[open] optional JSON [x,y,z] mm geodesic center for surface patch selection.") = "",
     around: tag(str, "[open] 'pin:<name>' or JSON [x,y,z] mm geodesic center for surface patch selection.") = "",
     loop_edge: tag(str, "[open] JSON [v1, v2] to open the quad face strip touching that edge loop.") = "",
@@ -376,6 +382,8 @@ def lod_tool(
             p["y_range_mm"] = _maybe_json(y_range_mm)
         if z_range_mm:
             p["z_range_mm"] = _maybe_json(z_range_mm)
+        if plane_range:
+            p["plane_range"] = _maybe_json(plane_range)
         if around_mm:
             p["around_mm"] = _maybe_json(around_mm)
         if around:
@@ -407,7 +415,28 @@ def lod_tool(
             "mirror_x": mirror_x,
             "smooth_iters": smooth_iters,
             "relax_iters": relax_iters,
+            "blend_radius_mm": blend_radius_mm,
+            "follow_radius_mm": follow_radius_mm,
         }
+        # Support inline one-shot scoping when window_id is omitted
+        if target:
+            p["target"] = target
+        if level is not None:
+            p["level"] = level
+        if region:
+            p["region"] = region
+        if around:
+            p["around"] = _maybe_json(around)
+        if radius_mm is not None:
+            p["radius_mm"] = radius_mm
+        if plane_range:
+            p["plane_range"] = _maybe_json(plane_range)
+        if pivot:
+            p["pivot"] = _maybe_json(pivot)
+        if propagate_to:
+            p["propagate_to"] = propagate_to
+        if rigid_follow:
+            p["rigid_follow"] = rigid_follow
         if grab:
             p["grab"] = _maybe_json(grab)
         if conform:
@@ -494,6 +523,8 @@ def lod_tool(
         }
         if z_range_mm:
             p["z_range_mm"] = _maybe_json(z_range_mm)
+        if plane_range:
+            p["plane_range"] = _maybe_json(plane_range)
         return pretty(call_blender("lod_extract_shell", p))
 
     if o == "material":

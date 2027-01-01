@@ -1823,15 +1823,22 @@ def lod_open(params):
     x_rng = params.get("x_range_mm")
     y_rng = params.get("y_range_mm")
     z_rng = params.get("z_range_mm")
+    plane_rng = params.get("plane_range")
     around_mm = params.get("around_mm")
     around_ref = params.get("around")
     radius_mm = params.get("radius_mm")
     facing_raw = params.get("facing")
     facing_min = float(params.get("facing_min", 0.25))
-    if any(p is not None for p in (x_rng, y_rng, z_rng, around_mm, around_ref, facing_raw)):
+    if any(p is not None for p in (x_rng, y_rng, z_rng, plane_rng, around_mm, around_ref, facing_raw)):
         eval_f = _evaluate_pyramid(data)
         V_lvl = eval_f["V"][level]
         V_mm = V_lvl * 1000.0
+        pr_orig = pr_ax = pr_d0 = pr_d1 = None
+        if isinstance(plane_rng, dict):
+            pr_orig = np.array([float(c) for c in plane_rng["origin_mm"]], dtype=np.float64)
+            pr_ax = np.array([float(c) for c in plane_rng["axis"]], dtype=np.float64)
+            pr_ax /= max(float(np.linalg.norm(pr_ax)), 1e-12)
+            pr_d0, pr_d1 = float(plane_rng["range_mm"][0]), float(plane_rng["range_mm"][1])
         # Resolve `around="pin:name"` or `around=[x,y,z]`
         if around_mm is None and around_ref is not None:
             if isinstance(around_ref, (list, tuple)) and len(around_ref) == 3:
@@ -1873,6 +1880,10 @@ def lod_open(params):
                 continue
             if z_rng is not None and not (float(z_rng[0]) <= fc[2] <= float(z_rng[1])):
                 continue
+            if pr_orig is not None:
+                proj = float(np.dot(fc - pr_orig, pr_ax))
+                if not (pr_d0 <= proj <= pr_d1):
+                    continue
             if geo_vset is not None and not any(int(vi) in geo_vset for vi in f):
                 continue
             if f_dir is not None:
@@ -2017,7 +2028,26 @@ def lod_edit(params):
     Automatically projects updates into tangent-space deltas at this LOD level and
     propagates ("follows along") through all finer LODs up to display_level.
     """
-    win, err = _get_active_window(params.get("window_id"))
+    # Support one-shot inline-scoped editing: if no `window_id` is given and `target` (or scope)
+    # is specified directly, open the exact local window automatically!
+    wid_arg = params.get("window_id")
+    if not wid_arg and any(params.get(k) for k in ("target", "region", "seam", "around", "around_mm", "loop_edge", "plane_range", "z_range_mm")):
+        open_p = {
+            "target": params.get("target") or "",
+            "level": int(params.get("level", 0)),
+            "frame": params.get("frame") or ("object" if any(params.get(k) is not None for k in ("around", "around_mm", "grab", "pivot", "conform")) else "auto"),
+            "expand": int(params.get("expand", 0)),
+        }
+        for k in ("region", "seam", "faces", "parent_faces", "from_selection", "loop_edge",
+                  "x_range_mm", "y_range_mm", "z_range_mm", "plane_range", "around", "around_mm", "radius_mm", "facing", "facing_min"):
+            if params.get(k) is not None and params.get(k) != "":
+                open_p[k] = params[k]
+        w_auto = lod_open(open_p)
+        if not w_auto.get("success"):
+            return w_auto
+        wid_arg = w_auto["window_id"]
+
+    win, err = _get_active_window(wid_arg)
     if err:
         return {"error": err}
     obj = bpy.data.objects.get(win["object"])
@@ -2066,7 +2096,7 @@ def lod_edit(params):
     local_nrm = {vi: nrm_win_l[k] for k, vi in enumerate(win_verts)}
     edited_vids = set()
 
-    # 1. Region-wide transform (scale -> rotate -> translate in local frame)
+    # 1. Region-wide transform (scale -> rotate -> translate in local frame, with optional pivot & smooth joint blend!)
     sc = params.get("scale")
     rot_deg = params.get("rotate_deg")
     trans = params.get("translate")
@@ -2087,12 +2117,34 @@ def lod_edit(params):
 
         t_vec = np.array([float(x) for x in trans], dtype=np.float64) if trans is not None else np.zeros(3)
 
+        # Optional custom pivot (pin:name or [x,y,z] mm) + smooth organic joint blend radius
+        pivot_raw = params.get("pivot")
+        if pivot_raw is not None:
+            if isinstance(pivot_raw, str):
+                pname = pivot_raw.strip()[4:] if pivot_raw.strip().startswith("pin:") else pivot_raw.strip()
+                pins_now = lod_pins.eval_all_pins_mm(data, eval_res)
+                if pname not in pins_now:
+                    return {"error": f"Unknown pivot pin '{pname}'"}
+                piv_obj_m = np.array(pins_now[pname], dtype=np.float64) / 1000.0
+                piv_mm = _to_local_mm(np.array([piv_obj_m]), frame)[0]
+            else:
+                piv_mm = np.array([float(x) for x in pivot_raw], dtype=np.float64)
+        else:
+            piv_mm = np.zeros(3, dtype=np.float64)
+        blend_rad = float(params.get("blend_radius_mm", 0.0))
+
         for vi in win_verts:
             w = _region_weight(vi)
             if w <= 0.0:
                 continue
             p0 = local_mm[vi]
-            p1 = (R @ (p0 * sc_vec)) + t_vec
+            if blend_rad > 1e-3:
+                d_piv = float(np.linalg.norm(p0 - piv_mm))
+                u_b = min(1.0, max(0.0, d_piv / blend_rad))
+                w = w * (3.0 * u_b * u_b - 2.0 * u_b * u_b * u_b)
+            if w <= 1e-6:
+                continue
+            p1 = piv_mm + (R @ ((p0 - piv_mm) * sc_vec)) + t_vec
             local_mm[vi] = p0 + w * (p1 - p0)
             edited_vids.add(vi)
 
@@ -2617,9 +2669,24 @@ def lod_edit(params):
                 else:
                     lvl_deltas[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
 
+    dl_before = int(data.get("display_level", data["max_level"]))
+    V_disp_before = eval_res["V"][dl_before].copy()
     new_eval = _sync_blender_mesh(obj, data)
     dl = int(data["display_level"])
-    return {
+
+    # Optional multi-object delta-field propagation (hair, lashes, clothes, eyeballs follow Body edits!)
+    followed = []
+    prop_spec = params.get("propagate_to")
+    rigid_spec = params.get("rigid_follow")
+    if edited_vids and (prop_spec or rigid_spec):
+        follow_rad = float(params.get("follow_radius_mm", 85.0))
+        followed = lod_multi.propagate_delta_field(
+            obj, V_disp_before, new_eval["V"][dl],
+            prop_spec, rigid_spec, follow_rad,
+            _load_lod, _sync_blender_mesh,
+        )
+
+    out_res = {
         "success": True,
         "window_id": win["id"],
         "object": obj.name,
@@ -2633,6 +2700,9 @@ def lod_edit(params):
         "display_faces": len(new_eval["topo"][dl]["faces"]),
         "status_focus": obj.name,
     }
+    if followed:
+        out_res["followed_objects"] = followed
+    return out_res
 
 
 def lod_status(params=None):

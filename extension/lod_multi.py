@@ -12,6 +12,7 @@ General 3D authoring & surgical-editing primitives for multi-part LOD characters
   - `lod_material`: assign clean Principled colors per object or per semantic region tag
 """
 
+import fnmatch
 import math
 
 import bmesh
@@ -20,8 +21,9 @@ import mathutils
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
+from mathutils.kdtree import KDTree
 
-from . import lod_topo
+from . import lod_pins, lod_topo
 
 
 # ── BVH Builder & Signed Distance Helper ─────────────────────────────────────
@@ -467,6 +469,19 @@ def _build_single_strand(name, pts_mm, params, sync_fn, bvh_align=None):
         "tags": {"0": {tag: list(range(len(f0)))}},
     }
     eval_res = sync_fn(obj, data)
+    # Automatically pin root, mid, and tip landmarks onto every created strand for casual 1-call curling/draping!
+    try:
+        p_root = pts[0]
+        p_mid = pts[len(pts) // 2]
+        p_tip = pts[-1]
+        data["pins"] = {
+            "root": lod_pins._bind_pin_at_point(eval_res, levels, p_root),
+            "mid": lod_pins._bind_pin_at_point(eval_res, levels, p_mid),
+            "tip": lod_pins._bind_pin_at_point(eval_res, levels, p_tip),
+        }
+        obj.data["bb_lod_v1"] = __import__("json").dumps(data, separators=(",", ":"))
+    except Exception:
+        pass
     return {
         "object": obj.name,
         "levels": [{"level": i, "verts": len(eval_res["V"][i]), "faces": len(eval_res["topo"][i]["faces"])} for i in range(levels + 1)],
@@ -556,8 +571,15 @@ def lod_extract_shell(params, resolve_obj, load_lod, eval_fn, faces_for_tag_fn, 
     z_rng = params.get("z_range_mm")
     x_rng = params.get("x_range_mm")
     y_rng = params.get("y_range_mm")
-    if z_rng or x_rng or y_rng:
+    plane_rng = params.get("plane_range")
+    if z_rng or x_rng or y_rng or plane_rng:
         V_mm = V_src * 1000.0
+        pr_orig = pr_ax = pr_d0 = pr_d1 = None
+        if isinstance(plane_rng, dict):
+            pr_orig = np.array([float(c) for c in plane_rng["origin_mm"]], dtype=np.float64)
+            pr_ax = np.array([float(c) for c in plane_rng["axis"]], dtype=np.float64)
+            pr_ax /= max(float(np.linalg.norm(pr_ax)), 1e-12)
+            pr_d0, pr_d1 = float(plane_rng["range_mm"][0]), float(plane_rng["range_mm"][1])
         kept = []
         for fi in cand_faces:
             fc = V_mm[list(faces_src[fi])].mean(axis=0)
@@ -567,6 +589,10 @@ def lod_extract_shell(params, resolve_obj, load_lod, eval_fn, faces_for_tag_fn, 
                 continue
             if y_rng and not (float(y_rng[0]) <= fc[1] <= float(y_rng[1])):
                 continue
+            if pr_orig is not None:
+                proj = float(np.dot(fc - pr_orig, pr_ax))
+                if not (pr_d0 <= proj <= pr_d1):
+                    continue
             kept.append(fi)
         cand_faces = kept
 
@@ -778,3 +804,123 @@ def lod_material(params, resolve_obj, load_lod, eval_fn, faces_for_tag_fn):
         "region": region or "whole",
         "assigned_faces": assigned,
     }
+
+
+# ── Surface Delta-Field Multi-Object Follow (Soft + Rigid Linked Deformation) ──
+
+def _match_scene_objects(spec, exclude_name):
+    """Resolve comma-separated object names or fnmatch globs (e.g. 'Hair_*,Outfit_*')."""
+    if not spec:
+        return []
+    pats = [s.strip() for s in (spec if isinstance(spec, list) else str(spec).split(",")) if str(s).strip()]
+    out = []
+    seen = {exclude_name}
+    for o in bpy.context.scene.objects:
+        if o.type != 'MESH' or o.name in seen:
+            continue
+        if any(fnmatch.fnmatch(o.name, p) for p in pats):
+            seen.add(o.name)
+            out.append(o)
+    return out
+
+
+def propagate_delta_field(
+    src_obj, V_before_obj, V_after_obj,
+    propagate_spec, rigid_spec, follow_radius_mm,
+    load_lod_fn, sync_fn,
+):
+    """Transfer `src_obj`'s 3D vertex displacement field onto linked soft/rigid LOD objects.
+
+    - `propagate_spec`: soft IDW surface follow (hair, lashes, brows, clothing follow Body edits!).
+    - `rigid_spec`: rigid translation follow (eyeballs, clips, buckles move without shearing!).
+    """
+    deltas_obj = V_after_obj - V_before_obj
+    mags = np.linalg.norm(deltas_obj, axis=1)
+    if float(mags.max()) < 1e-7:
+        return []
+
+    soft_objs = _match_scene_objects(propagate_spec, src_obj.name)
+    rigid_objs = _match_scene_objects(rigid_spec, src_obj.name)
+    if not soft_objs and not rigid_objs:
+        return []
+
+    # Build world-space pre-edit positions and displacements of src_obj
+    mw_s = src_obj.matrix_world
+    R_s = mw_s.to_3x3()
+    n_src = len(V_before_obj)
+    kd = KDTree(n_src)
+    w_deltas = np.empty((n_src, 3), dtype=np.float64)
+    for i in range(n_src):
+        pw = mw_s @ Vector((float(V_before_obj[i, 0]), float(V_before_obj[i, 1]), float(V_before_obj[i, 2])))
+        kd.insert(pw, i)
+        dw = R_s @ Vector((float(deltas_obj[i, 0]), float(deltas_obj[i, 1]), float(deltas_obj[i, 2])))
+        w_deltas[i] = (float(dw.x), float(dw.y), float(dw.z))
+    kd.balance()
+
+    rad_m = max(0.005, float(follow_radius_mm) / 1000.0)
+    updated = []
+
+    # 1. Soft IDW follow on each linked LOD mesh's L0 cage (preserving its own finer L1/L2 details!)
+    for tobj in soft_objs:
+        tdata = load_lod_fn(tobj)
+        if tdata is None:
+            continue
+        mw_t = tobj.matrix_world
+        R_t_inv = mw_t.to_3x3().inverted()
+        v0 = tdata["v0"]
+        moved_cnt = 0
+        for vi, p in enumerate(v0):
+            pw = mw_t @ Vector((float(p[0]), float(p[1]), float(p[2])))
+            nbrs = kd.find_n(pw, 6)
+            w_sum = 0.0
+            d_acc = np.zeros(3, dtype=np.float64)
+            for _co, si, dist in nbrs:
+                if dist > rad_m:
+                    continue
+                w = 1.0 / (dist * dist + 1e-6)
+                w_sum += w
+                d_acc += w * w_deltas[si]
+            if w_sum > 0.0:
+                disp_w = d_acc / w_sum
+                if float(np.linalg.norm(disp_w)) > 1e-7:
+                    disp_t = R_t_inv @ Vector((float(disp_w[0]), float(disp_w[1]), float(disp_w[2])))
+                    v0[vi] = [
+                        round(float(p[0]) + float(disp_t.x), 6),
+                        round(float(p[1]) + float(disp_t.y), 6),
+                        round(float(p[2]) + float(disp_t.z), 6),
+                    ]
+                    moved_cnt += 1
+        if moved_cnt > 0:
+            sync_fn(tobj, tdata)
+            updated.append({"object": tobj.name, "mode": "soft", "moved_l0_verts": moved_cnt})
+
+    # 2. Rigid translation follow (eyeballs, clips, buckles move solidly with nearest moved socket!)
+    for robj in rigid_objs:
+        rdata = load_lod_fn(robj)
+        if rdata is None:
+            continue
+        mw_r = robj.matrix_world
+        R_r_inv = mw_r.to_3x3().inverted()
+        v0 = rdata["v0"]
+        ctr_local = np.mean(np.array(v0, dtype=np.float64), axis=0)
+        ctr_w = mw_r @ Vector((float(ctr_local[0]), float(ctr_local[1]), float(ctr_local[2])))
+        nbrs = kd.find_n(ctr_w, 16)
+        w_sum = 0.0
+        d_acc = np.zeros(3, dtype=np.float64)
+        for _co, si, dist in nbrs:
+            if dist > rad_m * 1.5:
+                continue
+            w = 1.0 / (dist * dist + 1e-5)
+            w_sum += w
+            d_acc += w * w_deltas[si]
+        if w_sum > 0.0:
+            disp_w = d_acc / w_sum
+            if float(np.linalg.norm(disp_w)) > 1e-7:
+                disp_r = R_r_inv @ Vector((float(disp_w[0]), float(disp_w[1]), float(disp_w[2])))
+                dx, dy, dz = float(disp_r.x), float(disp_r.y), float(disp_r.z)
+                for vi, p in enumerate(v0):
+                    v0[vi] = [round(float(p[0]) + dx, 6), round(float(p[1]) + dy, 6), round(float(p[2]) + dz, 6)]
+                sync_fn(robj, rdata)
+                updated.append({"object": robj.name, "mode": "rigid", "delta_mm": [round(dx * 1000, 2), round(dy * 1000, 2), round(dz * 1000, 2)]})
+
+    return updated
