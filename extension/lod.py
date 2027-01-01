@@ -2614,9 +2614,9 @@ def lod_edit(params):
     for vi in edited_vids:
         V_cur[vi] = _from_local_mm(np.array([local_mm[vi]]), frame)[0]
 
-    # Optional object-space mirror across X=0 (fast exact KDTree mirror map + crease mirroring!)
+    # Optional object-space mirror across X=0 (strictly bijective + topological BFS mirror map + crease mirroring!)
     if bool(params.get("mirror_x", False)):
-        mmap = lod_topo.build_mirror_map(V_before)
+        mmap = lod_topo.build_mirror_map(V_before, faces=topo["faces"] if lvl == 0 else None)
         for vi in list(edited_vids):
             twin = mmap.get(vi)
             if twin is None:
@@ -2845,6 +2845,10 @@ def lod_bridge(params):
     return lod_topo.lod_bridge(params, _resolve_obj, _load_lod, _sync_blender_mesh, _parse_int_list)
 
 
+def lod_symmetrize(params):
+    return lod_topo.lod_symmetrize(params, _resolve_obj, _load_lod, _evaluate_pyramid, _sync_blender_mesh)
+
+
 def lod_profile(params):
     return lod_topo.lod_profile(params, _resolve_obj, _load_lod, _evaluate_pyramid)
 
@@ -2858,6 +2862,7 @@ TOOLS = {
     "lod_loop_cut": lod_loop_cut,
     "lod_delete_faces": lod_delete_faces,
     "lod_bridge": lod_bridge,
+    "lod_symmetrize": lod_symmetrize,
     "lod_from_skeleton": lod_from_skeleton,
     "lod_tag": lod_tag,
     "lod_set_level": lod_set_level,

@@ -24,13 +24,14 @@ from mathutils import Vector
 from mathutils.kdtree import KDTree
 
 
-# ── Fast Exact X=0 Mirror Map (C-accelerated KDTree) ─────────────────────────
+# ── Fast Exact Bijective X=0 Mirror Map (Topological BFS + C-KDTree) ─────────
 
-def build_mirror_map(V, tol_m=None):
-    """Map every vertex index i to its X=0 mirror twin j (or i on centerline).
+def build_mirror_map(V, tol_m=None, faces=None):
+    """Map every vertex index i to its unique X=0 mirror twin j (or i on centerline).
 
-    Uses Blender's C-accelerated KDTree; handles 50k+ verts in a few milliseconds.
-    Returns dict {i: j} for all matched vertices.
+    Enforces strict 1-to-1 bijectivity (never maps two vertices onto the same twin!).
+    When `faces` is supplied, also propagates exact topological symmetry outward from
+    the X=0 centerline so even asymmetrically deformed limbs pair 100% cleanly.
     """
     n = len(V)
     if n == 0:
@@ -41,20 +42,209 @@ def build_mirror_map(V, tol_m=None):
     kd.balance()
 
     if tol_m is None:
-        # Adaptive tolerance based on overall mesh scale (clamped 0.5mm..6mm)
         span = float(np.linalg.norm(V.max(axis=0) - V.min(axis=0)))
         tol_m = max(0.0008, min(0.006, span * 0.006))
 
     mmap = {}
+    used = set()
+    ctr_tol = max(1e-4, tol_m * 0.18)
+
+    # 1. Centerline vertices map strictly to themselves
     for i in range(n):
-        x, y, z = float(V[i, 0]), float(V[i, 1]), float(V[i, 2])
-        if abs(x) <= max(1e-4, tol_m * 0.15):
+        if abs(float(V[i, 0])) <= ctr_tol:
             mmap[i] = i
+            used.add(i)
+
+    # 2. Bijective geometric matching: collect candidate (+X, -X) pairs sorted by distance
+    cand_pairs = []
+    for i in range(n):
+        if i in used or float(V[i, 0]) <= 0.0:
             continue
-        _co, idx, dist = kd.find((-x, y, z))
-        if idx is not None and dist <= tol_m:
-            mmap[i] = int(idx)
+        x, y, z = float(V[i, 0]), float(V[i, 1]), float(V[i, 2])
+        _co, j, dist = kd.find((-x, y, z))
+        if j is not None and j != i and j not in used and dist <= tol_m and float(V[j, 0]) < 0.0:
+            cand_pairs.append((float(dist), i, int(j)))
+    cand_pairs.sort(key=lambda t: t[0])
+    for _d, i, j in cand_pairs:
+        if i not in used and j not in used:
+            mmap[i] = j
+            mmap[j] = i
+            used.add(i)
+            used.add(j)
+
+    # 3. Optional topological BFS completion for any remaining unpaired symmetric vertices
+    if faces is not None and len(used) < n:
+        # Build edge -> incident faces and vertex -> incident faces
+        e_to_f = {}
+        for fi, f in enumerate(faces):
+            m = len(f)
+            for c in range(m):
+                a, b = int(f[c]), int(f[(c + 1) % m])
+                ek = (a, b) if a < b else (b, a)
+                e_to_f.setdefault(ek, []).append(fi)
+
+        # Queue of matched directed edges (a, b) <-> (ma, mb) whose adjacent quads can pair new verts
+        from collections import deque
+        q = deque()
+        seen_fpair = set()
+        for (a, b), flist in e_to_f.items():
+            if a in mmap and b in mmap:
+                ma, mb = mmap[a], mmap[b]
+                if ma == a and mb == b:
+                    # Centerline edge: its 2 incident faces mirror each other!
+                    if len(flist) == 2:
+                        q.append((a, b, flist[0], flist[1]))
+                else:
+                    mek = (ma, mb) if ma < mb else (mb, ma)
+                    mflist = e_to_f.get(mek)
+                    if mflist and len(flist) == 2 and len(mflist) == 2:
+                        for fa in flist:
+                            for fb in mflist:
+                                if fa != fb:
+                                    q.append((a, b, fa, fb))
+
+        while q:
+            a, b, fa, fb = q.popleft()
+            key_fp = (fa, fb) if fa < fb else (fb, fa)
+            if key_fp in seen_fpair or fa == fb:
+                continue
+            fA, fB = faces[fa], faces[fb]
+            if len(fA) != len(fB) or len(fA) != 4:
+                continue
+            ma, mb = mmap.get(a), mmap.get(b)
+            if ma is None or mb is None:
+                continue
+            if ma not in fB or mb not in fB:
+                continue
+            # Align cyclic order around quad fA from a->b, and mirror quad fB from ma->mb (opposite winding!)
+            ia = list(fA).index(a)
+            ib = list(fA).index(b)
+            stepA = 1 if (ia + 1) % 4 == ib else -1
+            ordA = [int(fA[(ia + k * stepA) % 4]) for k in range(4)]
+
+            ima = list(fB).index(ma)
+            imb = list(fB).index(mb)
+            stepB = 1 if (ima + 1) % 4 == imb else -1
+            ordB = [int(fB[(ima + k * stepB) % 4]) for k in range(4)]
+
+            # Verify already-mapped verts agree (and aren't on wrong sides)
+            conflict = False
+            for va, vb in zip(ordA, ordB):
+                if va in mmap and mmap[va] != vb:
+                    conflict = True
+                    break
+                if vb in mmap and mmap[vb] != va:
+                    conflict = True
+                    break
+            if conflict:
+                continue
+            seen_fpair.add(key_fp)
+            newly_mapped = []
+            for va, vb in zip(ordA, ordB):
+                if va not in used and vb not in used:
+                    mmap[va] = vb
+                    mmap[vb] = va
+                    used.add(va)
+                    used.add(vb)
+                    newly_mapped.append((va, vb))
+            # Enqueue opposite & side edges of this newly matched quad pair!
+            for k in range(4):
+                u1, u2 = ordA[k], ordA[(k + 1) % 4]
+                mu1, mu2 = ordB[k], ordB[(k + 1) % 4]
+                ek1 = (u1, u2) if u1 < u2 else (u2, u1)
+                ek2 = (mu1, mu2) if mu1 < mu2 else (mu2, mu1)
+                fs1 = [nf for nf in e_to_f.get(ek1, ()) if nf != fa]
+                fs2 = [nf for nf in e_to_f.get(ek2, ()) if nf != fb]
+                if len(fs1) == 1 and len(fs2) == 1:
+                    q.append((u1, u2, fs1[0], fs2[0]))
+
     return mmap
+
+
+def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
+    """Enforce exact 0.000mm X=0 mirror symmetry from `source_side` (+X or -X) across L0..Lmax.
+
+    Uses topological BFS mirror pairing so even an asymmetrically deformed/twisted limb
+    snaps cleanly back to an exact mirror of the opposite side while preserving all L1/L2 deltas!
+    """
+    obj, err = resolve_obj(params.get("target"))
+    if err:
+        return {"error": err}
+    data = load_lod(obj)
+    if data is None:
+        return {"error": f"Object '{obj.name}' has no LOD stack"}
+
+    src_side = str(params.get("source_side", "+X")).upper().strip()
+    from_pos = (src_side != "-X")
+
+    eval_res = eval_fn(data)
+    V0 = eval_res["V"][0].copy()
+    f0 = data["f0"]
+    mmap0 = build_mirror_map(V0, tol_m=0.012, faces=f0)
+
+    moved_l0 = 0
+    for i, j in list(mmap0.items()):
+        if i == j:
+            if abs(data["v0"][i][0]) > 1e-6:
+                data["v0"][i][0] = 0.0
+                moved_l0 += 1
+            continue
+        xi, xj = float(V0[i, 0]), float(V0[j, 0])
+        is_src = (xi > xj) if from_pos else (xi < xj)
+        if not is_src:
+            continue
+        p = data["v0"][i]
+        target_p = [round(-float(p[0]), 6), round(float(p[1]), 6), round(float(p[2]), 6)]
+        if data["v0"][j] != target_p:
+            data["v0"][j] = target_p
+            moved_l0 += 1
+
+    # Also symmetrize L1..Lmax stored deltas cleanly onto exact post-L0-symmetrized positions!
+    eval_mid = eval_fn(data)
+    max_lvl = int(data["max_level"])
+    moved_fine = 0
+    for lvl in range(1, max_lvl + 1):
+        lvl_key = str(lvl)
+        ld = (data.get("deltas") or {}).get(lvl_key)
+        if not ld:
+            continue
+        V_cur = eval_mid["V"][lvl].copy()
+        V_base = eval_mid["V_base"][lvl]
+        T1, T2, N_f, scale_f = eval_mid["frames"][lvl]
+        mmap_l = build_mirror_map(V_base, tol_m=0.005)
+        for vi_s in list(ld.keys()):
+            vi = int(vi_s)
+            vj = mmap_l.get(vi)
+            if vj is None or vj == vi:
+                continue
+            xi, xj = float(V_base[vi, 0]), float(V_base[vj, 0])
+            is_src = (xi > xj) if from_pos else (xi < xj)
+            if not is_src:
+                continue
+            p_src = V_cur[vi]
+            p_mir = np.array([-p_src[0], p_src[1], p_src[2]])
+            diff = p_mir - V_base[vj]
+            s = float(scale_f[vj])
+            ld[str(vj)] = [
+                round(float(np.dot(diff, T1[vj])) / s, 6),
+                round(float(np.dot(diff, T2[vj])) / s, 6),
+                round(float(np.dot(diff, N_f[vj])) / s, 6),
+            ]
+            moved_fine += 1
+
+    new_eval = sync_fn(obj, data)
+    dl = int(data["display_level"])
+    return {
+        "success": True,
+        "object": obj.name,
+        "source_side": "+X" if from_pos else "-X",
+        "paired_l0_verts": len(mmap0),
+        "total_l0_verts": len(V0),
+        "symmetrized_l0": moved_l0,
+        "symmetrized_fine": moved_fine,
+        "display_verts": len(new_eval["V"][dl]),
+        "status_focus": obj.name,
+    }
 
 
 def mirror_face_ids_l0(bm, face_ids, tol_m=0.004):

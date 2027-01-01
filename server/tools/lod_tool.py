@@ -10,7 +10,7 @@ from server._core import call_blender, mcp
 from ._common import pretty, tag, unknown
 
 _OPS = [
-    "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+    "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge", "symmetrize",
     "from_skeleton", "tag", "set_level", "material",
     "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "diagnose", "profile", "view", "status", "reset",
 ]
@@ -79,7 +79,7 @@ def _fmt_window(d: dict) -> str:
 @mcp.tool(name="lod")
 def lod_tool(
     op: Literal[
-        "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+        "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge", "symmetrize",
         "from_skeleton", "tag", "set_level", "material",
         "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "diagnose", "profile", "view", "status", "reset",
     ] = "status",
@@ -310,6 +310,12 @@ def lod_tool(
         if not d.get("success"):
             return d.get("error", pretty(d))
         return f"✓ lod bridge {d['object']}: loops={d['bridged_loop_counts']} +{d['created_faces_l0']}f {_fmt_levels(d['levels'])}"
+
+    if o == "symmetrize":
+        d = call_blender("lod_symmetrize", {"target": target, "source_side": name or "+X"})
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod symmetrize {d['object']} ({d['source_side']}): paired {d['paired_l0_verts']}/{d['total_l0_verts']} L0v, synced {d['symmetrized_l0']} L0 + {d['symmetrized_fine']} fine"
 
     if o == "profile":
         p = {"target": target, "axis": axis, "steps": steps, "head_h_mm": head_h_mm}
