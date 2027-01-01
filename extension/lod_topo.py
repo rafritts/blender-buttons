@@ -109,9 +109,12 @@ def _add_quad_grid_cap(verts, faces, ring_vids, flip=False):
 
     # Split n = 2 * (w + h) into grid of w columns (front/back) x h rows (left/right)
     half = n // 2
-    # Choose w even when possible so front/back centerline X=0 stays an exact grid line!
+    # Keep w even whenever possible (and both w, h even for n % 4 == 0) so front/back centerline X=0 stays exact!
     if half % 2 == 0:
         w = h = half // 2
+        if w % 2 != 0:
+            w += 1
+            h -= 1
     else:
         # e.g. n=6 -> half=3 -> w=2, h=1; n=10 -> half=5 -> w=2, h=3; n=14 -> w=4, h=3
         w = half // 2

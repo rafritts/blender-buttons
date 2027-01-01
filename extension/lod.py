@@ -1789,6 +1789,62 @@ def lod_open(params):
     if not win_faces:
         return {"error": "Selected window is empty"}
 
+    # Optional spatial & directional refinement (eliminates hunting raw face IDs on large meshes!)
+    x_rng = params.get("x_range_mm")
+    y_rng = params.get("y_range_mm")
+    z_rng = params.get("z_range_mm")
+    around_mm = params.get("around_mm")
+    radius_mm = params.get("radius_mm")
+    facing_raw = params.get("facing")
+    facing_min = float(params.get("facing_min", 0.25))
+    if any(p is not None for p in (x_rng, y_rng, z_rng, around_mm, facing_raw)):
+        eval_f = _evaluate_pyramid(data)
+        V_lvl = eval_f["V"][level]
+        V_mm = V_lvl * 1000.0
+        f_dir = None
+        if facing_raw is not None:
+            f_dir = np.array([float(c) for c in facing_raw], dtype=np.float64)
+            f_dir /= max(float(np.linalg.norm(f_dir)), 1e-12)
+
+        # Optional geodesic radius around a 3D point (or nearest vertex)
+        geo_vset = None
+        if around_mm is not None and radius_mm is not None:
+            pt_m = np.array([float(c) / 1000.0 for c in around_mm], dtype=np.float64)
+            cand_vs = sorted({int(vi) for fi in win_faces for vi in faces[fi]})
+            if cand_vs:
+                seed_v = min(cand_vs, key=lambda vi: float(np.linalg.norm(V_lvl[vi] - pt_m)))
+                win_face_list = [faces[fi] for fi in win_faces]
+                g_dists = lod_topo.geodesic_distances_from(V_lvl, win_face_list, cand_vs, [seed_v], float(radius_mm) / 1000.0)
+                geo_vset = set(g_dists.keys())
+
+        filtered = []
+        for fi in win_faces:
+            f = faces[fi]
+            pts = V_mm[list(f)]
+            fc = pts.mean(axis=0)
+            if x_rng is not None and not (float(x_rng[0]) <= fc[0] <= float(x_rng[1])):
+                continue
+            if y_rng is not None and not (float(y_rng[0]) <= fc[1] <= float(y_rng[1])):
+                continue
+            if z_rng is not None and not (float(z_rng[0]) <= fc[2] <= float(z_rng[1])):
+                continue
+            if geo_vset is not None and not any(int(vi) in geo_vset for vi in f):
+                continue
+            if f_dir is not None:
+                e1 = pts[1] - pts[0]
+                e2 = pts[2] - pts[0]
+                fn = np.cross(e1, e2)
+                fn_len = float(np.linalg.norm(fn))
+                if fn_len < 1e-9 or float(np.dot(fn / fn_len, f_dir)) < facing_min:
+                    continue
+            filtered.append(fi)
+        if not filtered:
+            return {"error": "Spatial/facing filter matched 0 faces in window"}
+        if expand > 0 and not (seam or region or parent_faces_param or faces_param or from_selection):
+            filtered = sorted(_expand_faces(faces, set(filtered), rings=expand))
+        win_faces = filtered
+        scope_desc += f"[filtered:{len(win_faces)}f]"
+
     return _open_window_internal(obj, data, level, win_faces, scope_desc, frame_mode=frame_mode)
 
 

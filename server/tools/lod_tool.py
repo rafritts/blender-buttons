@@ -129,6 +129,13 @@ def lod_tool(
     region: tag(str, "[open] semantic region tag name (or comma-list union).") = "",
     seam: tag(str, "[open] 'regionA,regionB' to open a local window straddling their junction.") = "",
     from_selection: tag(bool, "[open] open window mapped from live Blender Edit/mesh selection.") = False,
+    x_range_mm: tag(str, "[open] optional JSON [xmin, xmax] object-mm spatial face filter.") = "",
+    y_range_mm: tag(str, "[open] optional JSON [ymin, ymax] object-mm spatial face filter.") = "",
+    z_range_mm: tag(str, "[open] optional JSON [zmin, zmax] object-mm spatial face filter.") = "",
+    around_mm: tag(str, "[open] optional JSON [x,y,z] mm geodesic center for surface patch selection.") = "",
+    radius_mm: tag(float, "[open] geodesic radius in mm around `around_mm`.") = None,
+    facing: tag(str, "[open] optional JSON [nx,ny,nz] face normal direction filter.") = "",
+    facing_min: tag(float, "[open] minimum dot product with `facing` (default 0.25).") = 0.25,
     expand: tag(int, "[open/zoom] expand face selection by N neighbor rings.") = 0,
     frame: tag(str, "[open/zoom] auto (default: protrusion/patch local frame) | object.") = "auto",
     window_id: tag(str, "[read/edit/zoom/view] specific window id (empty = active top of stack).") = "",
@@ -341,6 +348,19 @@ def lod_tool(
             p["faces"] = faces
         if parent_faces:
             p["parent_faces"] = parent_faces
+        if x_range_mm:
+            p["x_range_mm"] = _maybe_json(x_range_mm)
+        if y_range_mm:
+            p["y_range_mm"] = _maybe_json(y_range_mm)
+        if z_range_mm:
+            p["z_range_mm"] = _maybe_json(z_range_mm)
+        if around_mm:
+            p["around_mm"] = _maybe_json(around_mm)
+        if radius_mm is not None:
+            p["radius_mm"] = radius_mm
+        if facing:
+            p["facing"] = _maybe_json(facing)
+            p["facing_min"] = facing_min
         return _fmt_window(call_blender("lod_open", p))
 
     if o == "zoom":
