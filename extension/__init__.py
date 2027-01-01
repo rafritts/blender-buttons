@@ -7,6 +7,8 @@ from bpy.app.handlers import persistent
 
 from . import server, state, ui
 
+_NEEDS_RELOAD = False
+
 
 @persistent
 def _on_load_post(*_args):
@@ -16,16 +18,18 @@ def _on_load_post(*_args):
 
 
 def register():
-    global server, state, ui
-    _stale = [m for m in list(sys.modules) if m.startswith(__name__ + ".")]
-    if _stale:
-        try:
-            for _m in _stale:
-                del sys.modules[_m]
-            from . import server as _s, state as _st, ui as _ui
-            server, state, ui = _s, _st, _ui
-        except Exception as _e:
-            print(f"[blender_buttons] hot-reload failed: {_e}")
+    global server, state, ui, _NEEDS_RELOAD
+    if _NEEDS_RELOAD:
+        _stale = [m for m in list(sys.modules) if m.startswith(__name__ + ".")]
+        if _stale:
+            try:
+                for _m in _stale:
+                    del sys.modules[_m]
+                from . import server as _s, state as _st, ui as _ui
+                server, state, ui = _s, _st, _ui
+            except Exception as _e:
+                print(f"[blender_buttons] hot-reload failed: {_e}")
+        _NEEDS_RELOAD = False
 
     for cls in ui.CLASSES:
         bpy.utils.register_class(cls)
@@ -56,6 +60,8 @@ def register():
 
 
 def unregister():
+    global _NEEDS_RELOAD
+    _NEEDS_RELOAD = True
     state._running = False
     if state._server_sock is not None:
         try:

@@ -108,6 +108,7 @@ def lod_tool(
     # window selection
     region: tag(str, "[open] semantic region tag name (or comma-list union).") = "",
     seam: tag(str, "[open] 'regionA,regionB' to open a local window straddling their junction.") = "",
+    from_selection: tag(bool, "[open] open window mapped from live Blender Edit/mesh selection.") = False,
     expand: tag(int, "[open/zoom] expand face selection by N neighbor rings.") = 0,
     frame: tag(str, "[open/zoom] auto (default: protrusion/patch local frame) | object.") = "auto",
     window_id: tag(str, "[read/edit/zoom/view] specific window id (empty = active top of stack).") = "",
@@ -227,6 +228,8 @@ def lod_tool(
 
     if o == "open":
         p = {"target": target, "level": level, "frame": frame, "expand": expand}
+        if from_selection:
+            p["from_selection"] = True
         if region:
             p["region"] = region
         if seam:

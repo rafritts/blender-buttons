@@ -724,6 +724,7 @@ def get_selection(params=None):
         entry = {
             "name": obj.name,
             "type": obj.type,
+            "mode": obj.mode,
             "active": (obj == active),
             "collections": [c.name for c in obj.users_collection],
             "location": [round(float(v), 4) for v in obj.location],
@@ -737,6 +738,33 @@ def get_selection(params=None):
             },
             "nearby_surfaces": nearby,
         }
+        if obj.type == 'MESH' and obj.data is not None:
+            sel_v, sel_e, sel_f = [], [], []
+            if obj.mode == 'EDIT':
+                try:
+                    import bmesh as _bm
+                    bm_ed = _bm.from_edit_mesh(obj.data)
+                    bm_ed.verts.ensure_lookup_table()
+                    bm_ed.edges.ensure_lookup_table()
+                    bm_ed.faces.ensure_lookup_table()
+                    sel_v = [v.index for v in bm_ed.verts if v.select]
+                    sel_e = [e.index for e in bm_ed.edges if e.select]
+                    sel_f = [f.index for f in bm_ed.faces if f.select]
+                except Exception:
+                    pass
+            else:
+                sel_v = [v.index for v in obj.data.vertices if v.select]
+                sel_e = [e.index for e in obj.data.edges if e.select]
+                sel_f = [p.index for p in obj.data.polygons if p.select]
+            if sel_v or sel_e or sel_f:
+                entry["mesh_selection"] = {
+                    "verts_count": len(sel_v),
+                    "edges_count": len(sel_e),
+                    "faces_count": len(sel_f),
+                    "verts": sel_v[:200],
+                    "edges": sel_e[:200],
+                    "faces": sel_f[:200],
+                }
         if is_collection_instance(obj):
             entry["instance_collection"] = obj.instance_collection.name
         items.append(entry)

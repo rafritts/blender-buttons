@@ -1648,8 +1648,42 @@ def lod_open(params):
     seam = (params.get("seam") or "").strip()
     faces_param = params.get("faces")
     parent_faces_param = params.get("parent_faces")
+    from_selection = bool(params.get("from_selection", False))
 
-    if seam:
+    if from_selection:
+        disp_lvl = int(data.get("display_level", max_level))
+        sel_f = []
+        if obj.mode == 'EDIT':
+            bm_ed = bmesh.from_edit_mesh(obj.data)
+            bm_ed.faces.ensure_lookup_table()
+            sel_f = [f.index for f in bm_ed.faces if f.select]
+            if not sel_f:
+                sel_v = {v.index for v in bm_ed.verts if v.select}
+                if sel_v:
+                    sel_f = [f.index for f in bm_ed.faces if any(v.index in sel_v for v in f.verts)]
+        else:
+            sel_f = [p.index for p in obj.data.polygons if p.select]
+            if not sel_f:
+                sel_v = {v.index for v in obj.data.vertices if v.select}
+                if sel_v:
+                    sel_f = [p.index for p in obj.data.polygons if any(vi in sel_v for vi in p.vertices)]
+        if not sel_f:
+            return {"error": f"No selected faces/verts on '{obj.name}'"}
+        # Map selected display_level faces to requested `level` via parent_faces ancestry
+        cur_f = set(sel_f)
+        if level < disp_lvl:
+            for step_l in range(disp_lvl, level, -1):
+                pf = topos[step_l]["parent_faces"]
+                cur_f = {pf[fi] for fi in cur_f if 0 <= fi < len(pf)}
+        elif level > disp_lvl:
+            for step_l in range(disp_lvl + 1, level + 1):
+                pf = topos[step_l]["parent_faces"]
+                cur_f = {cfi for cfi, pfi in enumerate(pf) if pfi in cur_f}
+        if expand > 0:
+            cur_f = _expand_faces(faces, cur_f, rings=expand)
+        win_faces = sorted(cur_f)
+        scope_desc = f"selection(L{disp_lvl}:{len(sel_f)}f→L{level})"
+    elif seam:
         parts = [p.strip() for p in seam.replace(":", ",").split(",") if p.strip()]
         if len(parts) != 2:
             return {"error": "`seam` must be 'regionA,regionB' (e.g. 'thumb,palm')"}
