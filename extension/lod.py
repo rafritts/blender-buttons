@@ -2257,7 +2257,9 @@ def lod_edit(params):
             else:
                 piv_mm = np.array([float(x) for x in pivot_raw], dtype=np.float64)
         else:
-            piv_mm = np.zeros(3, dtype=np.float64)
+            # In object frame, default pivot is the window centroid (never world [0,0,0]!)
+            # unless pivot=[0,0,0] is explicitly passed. In auto/patch frame, local origin IS centroid.
+            piv_mm = pts_win_mm.mean(axis=0) if (frame.get("kind") == "object" and len(pts_win_mm)) else np.zeros(3, dtype=np.float64)
         blend_rad = float(params.get("blend_radius_mm", 0.0))
 
         for vi in win_verts:
@@ -2734,7 +2736,29 @@ def lod_edit(params):
                             ld[ks] = [round(c * factor, 6) for c in ld[ks]]
                         damped_count += 1
 
+    _edit_keys = (
+        "set", "delta", "push", "translate", "scale", "rotate_deg", "flatten",
+        "crease_line", "grab", "conform", "smooth_iters", "relax_iters",
+        "creases", "creases_path", "crease_border", "clear_deltas", "damp_deltas",
+    )
     if not edited_vids and creased_count == 0 and damped_count == 0:
+        if any(params.get(k) not in (None, False, 0, "", [], {}) for k in _edit_keys):
+            dl = int(data.get("display_level", data["max_level"]))
+            return {
+                "success": True,
+                "window_id": win["id"],
+                "object": obj.name,
+                "level": lvl,
+                "propagated_to": int(data["max_level"]),
+                "display_level": dl,
+                "moved_verts": 0,
+                "creased_edges": 0,
+                "max_delta_mm": 0.0,
+                "display_verts": len(eval_res["V"][dl]),
+                "display_faces": len(eval_res["topo"][dl]["faces"]),
+                "note": "no vertices needed adjustment",
+                "status_focus": obj.name,
+            }
         return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, flatten, crease_line, grab, conform, smooth_iters, relax_iters, creases, creases_path, crease_border, clear_deltas, or damp_deltas)"}
 
     # Convert edited window verts back to object space
