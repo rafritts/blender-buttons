@@ -55,26 +55,8 @@ def build_mirror_map(V, tol_m=None, faces=None):
             mmap[i] = i
             used.add(i)
 
-    # 2. Bijective geometric matching: collect candidate (+X, -X) pairs sorted by distance
-    cand_pairs = []
-    for i in range(n):
-        if i in used or float(V[i, 0]) <= 0.0:
-            continue
-        x, y, z = float(V[i, 0]), float(V[i, 1]), float(V[i, 2])
-        _co, j, dist = kd.find((-x, y, z))
-        if j is not None and j != i and j not in used and dist <= tol_m and float(V[j, 0]) < 0.0:
-            cand_pairs.append((float(dist), i, int(j)))
-    cand_pairs.sort(key=lambda t: t[0])
-    for _d, i, j in cand_pairs:
-        if i not in used and j not in used:
-            mmap[i] = j
-            mmap[j] = i
-            used.add(i)
-            used.add(j)
-
-    # 3. Optional topological BFS completion for any remaining unpaired symmetric vertices
-    if faces is not None and len(used) < n:
-        # Build edge -> incident faces and vertex -> incident faces
+    # 2. Topological BFS from exact X=0 centerline edges FIRST (100% immune to deformed/twisted limbs!)
+    if faces is not None and used:
         e_to_f = {}
         for fi, f in enumerate(faces):
             m = len(f)
@@ -83,25 +65,12 @@ def build_mirror_map(V, tol_m=None, faces=None):
                 ek = (a, b) if a < b else (b, a)
                 e_to_f.setdefault(ek, []).append(fi)
 
-        # Queue of matched directed edges (a, b) <-> (ma, mb) whose adjacent quads can pair new verts
         from collections import deque
         q = deque()
         seen_fpair = set()
         for (a, b), flist in e_to_f.items():
-            if a in mmap and b in mmap:
-                ma, mb = mmap[a], mmap[b]
-                if ma == a and mb == b:
-                    # Centerline edge: its 2 incident faces mirror each other!
-                    if len(flist) == 2:
-                        q.append((a, b, flist[0], flist[1]))
-                else:
-                    mek = (ma, mb) if ma < mb else (mb, ma)
-                    mflist = e_to_f.get(mek)
-                    if mflist and len(flist) == 2 and len(mflist) == 2:
-                        for fa in flist:
-                            for fb in mflist:
-                                if fa != fb:
-                                    q.append((a, b, fa, fb))
+            if a in mmap and b in mmap and mmap[a] == a and mmap[b] == b and len(flist) == 2:
+                q.append((a, b, flist[0], flist[1]))
 
         while q:
             a, b, fa, fb = q.popleft()
@@ -112,22 +81,16 @@ def build_mirror_map(V, tol_m=None, faces=None):
             if len(fA) != len(fB) or len(fA) != 4:
                 continue
             ma, mb = mmap.get(a), mmap.get(b)
-            if ma is None or mb is None:
+            if ma is None or mb is None or ma not in fB or mb not in fB:
                 continue
-            if ma not in fB or mb not in fB:
-                continue
-            # Align cyclic order around quad fA from a->b, and mirror quad fB from ma->mb (opposite winding!)
-            ia = list(fA).index(a)
-            ib = list(fA).index(b)
+            ia, ib = list(fA).index(a), list(fA).index(b)
             stepA = 1 if (ia + 1) % 4 == ib else -1
             ordA = [int(fA[(ia + k * stepA) % 4]) for k in range(4)]
 
-            ima = list(fB).index(ma)
-            imb = list(fB).index(mb)
+            ima, imb = list(fB).index(ma), list(fB).index(mb)
             stepB = 1 if (ima + 1) % 4 == imb else -1
             ordB = [int(fB[(ima + k * stepB) % 4]) for k in range(4)]
 
-            # Verify already-mapped verts agree (and aren't on wrong sides)
             conflict = False
             for va, vb in zip(ordA, ordB):
                 if va in mmap and mmap[va] != vb:
@@ -139,15 +102,12 @@ def build_mirror_map(V, tol_m=None, faces=None):
             if conflict:
                 continue
             seen_fpair.add(key_fp)
-            newly_mapped = []
             for va, vb in zip(ordA, ordB):
                 if va not in used and vb not in used:
                     mmap[va] = vb
                     mmap[vb] = va
                     used.add(va)
                     used.add(vb)
-                    newly_mapped.append((va, vb))
-            # Enqueue opposite & side edges of this newly matched quad pair!
             for k in range(4):
                 u1, u2 = ordA[k], ordA[(k + 1) % 4]
                 mu1, mu2 = ordB[k], ordB[(k + 1) % 4]
@@ -157,6 +117,24 @@ def build_mirror_map(V, tol_m=None, faces=None):
                 fs2 = [nf for nf in e_to_f.get(ek2, ()) if nf != fb]
                 if len(fs1) == 1 and len(fs2) == 1:
                     q.append((u1, u2, fs1[0], fs2[0]))
+
+    # 3. Bijective geometric matching fallback for any remaining unpaired/disconnected verts
+    if len(used) < n:
+        cand_pairs = []
+        for i in range(n):
+            if i in used or float(V[i, 0]) <= 0.0:
+                continue
+            x, y, z = float(V[i, 0]), float(V[i, 1]), float(V[i, 2])
+            _co, j, dist = kd.find((-x, y, z))
+            if j is not None and j != i and j not in used and dist <= tol_m and float(V[j, 0]) < 0.0:
+                cand_pairs.append((float(dist), i, int(j)))
+        cand_pairs.sort(key=lambda t: t[0])
+        for _d, i, j in cand_pairs:
+            if i not in used and j not in used:
+                mmap[i] = j
+                mmap[j] = i
+                used.add(i)
+                used.add(j)
 
     return mmap
 
