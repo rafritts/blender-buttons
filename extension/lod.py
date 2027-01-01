@@ -22,7 +22,7 @@ import mathutils
 import numpy as np
 from mathutils import Vector
 
-from . import lod_pins, lod_topo
+from . import lod_multi, lod_pins, lod_topo
 
 _LOD_PROP_KEY = "bb_lod_v1"
 
@@ -562,6 +562,25 @@ def _sync_blender_mesh(obj, data, eval_res=None):
     me.materials.clear()
     for m in mats:
         me.materials.append(m)
+    # Reapply persisted per-region materials across LOD re-evaluations
+    rmats = data.get("region_materials") or {}
+    if rmats:
+        slot_by_name = {m.name: idx for idx, m in enumerate(me.materials) if m is not None}
+        for reg_str, mname in rmats.items():
+            sidx = slot_by_name.get(mname)
+            if sidx is None:
+                mat_db = bpy.data.materials.get(mname)
+                if mat_db is not None:
+                    me.materials.append(mat_db)
+                    sidx = len(me.materials) - 1
+                    slot_by_name[mname] = sidx
+            if sidx is not None:
+                for rn in [r.strip() for r in reg_str.split(",") if r.strip()]:
+                    rf = _faces_for_tag(data, eval_res["topo"], lvl, rn)
+                    if rf:
+                        for fi in rf:
+                            if 0 <= fi < len(me.polygons):
+                                me.polygons[fi].material_index = sidx
     me[_LOD_PROP_KEY] = saved_prop
     me.update()
     try:
@@ -2382,6 +2401,18 @@ def lod_edit(params):
                 local_mm[vi] = p_new
                 edited_vids.add(vi)
 
+    # 6c. Inter-mesh clearance conforming (`conform`)
+    conform_spec = params.get("conform")
+    if isinstance(conform_spec, dict):
+        moved_c, c_err = lod_multi.apply_conform_to_window(
+            obj, win_verts, border_set, pin_border, frame, local_mm,
+            _to_local_mm, _from_local_mm, conform_spec,
+        )
+        if c_err:
+            return {"error": c_err}
+        if moved_c:
+            edited_vids.update(moved_c)
+
     # 7. Optional Laplacian smooth passes inside window (always pins border if present)
     smooth_iters = max(0, int(params.get("smooth_iters", 0)))
     smooth_factor = float(params.get("smooth_factor", 0.5))
@@ -2499,8 +2530,33 @@ def lod_edit(params):
                     lvl_creases[ks] = round(float(sval), 4)
                 creased_count += 1
 
-    if not edited_vids and creased_count == 0:
-        return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, flatten, crease_line, smooth_iters, creases, or crease_border)"}
+    # 8b. Optional multires delta hygiene (`clear_deltas` or `damp_deltas` on finer levels inside window)
+    clear_deltas = bool(params.get("clear_deltas", False))
+    damp_deltas = params.get("damp_deltas")
+    damped_count = 0
+    if clear_deltas or damp_deltas is not None:
+        factor = 0.0 if clear_deltas else max(0.0, min(1.0, float(damp_deltas)))
+        cur_fset = set(win["faces"])
+        topos = eval_res["topo"]
+        for fine_l in range(max(1, lvl), int(data["max_level"]) + 1):
+            if fine_l > lvl:
+                pf = topos[fine_l]["parent_faces"]
+                cur_fset = {cfi for cfi, pfi in enumerate(pf) if pfi in cur_fset}
+            fine_faces = topos[fine_l]["faces"]
+            fine_vids = {int(vi) for fi in cur_fset for vi in fine_faces[fi]}
+            ld = (data.get("deltas") or {}).get(str(fine_l))
+            if ld:
+                for vi in fine_vids:
+                    ks = str(vi)
+                    if ks in ld:
+                        if factor <= 1e-6:
+                            ld.pop(ks, None)
+                        else:
+                            ld[ks] = [round(c * factor, 6) for c in ld[ks]]
+                        damped_count += 1
+
+    if not edited_vids and creased_count == 0 and damped_count == 0:
+        return {"error": "No edits specified (provide set, delta, push, translate, scale, rotate_deg, flatten, crease_line, grab, conform, smooth_iters, relax_iters, creases, creases_path, crease_border, clear_deltas, or damp_deltas)"}
 
     # Convert edited window verts back to object space
     for vi in edited_vids:
@@ -2683,6 +2739,22 @@ def lod_loops(params):
     return lod_pins.lod_loops(params, _resolve_obj, _load_lod, _evaluate_pyramid)
 
 
+def lod_diagnose(params):
+    return lod_multi.lod_diagnose(params, _resolve_obj, _load_lod, _evaluate_pyramid)
+
+
+def lod_create_strand(params):
+    return lod_multi.lod_create_strand(params, _sync_blender_mesh)
+
+
+def lod_extract_shell(params):
+    return lod_multi.lod_extract_shell(params, _resolve_obj, _load_lod, _evaluate_pyramid, _faces_for_tag, _sync_blender_mesh)
+
+
+def lod_material(params):
+    return lod_multi.lod_material(params, _resolve_obj, _load_lod, _evaluate_pyramid, _faces_for_tag)
+
+
 def lod_loft(params):
     return lod_topo.lod_loft(params, _sync_blender_mesh)
 
@@ -2728,6 +2800,10 @@ TOOLS = {
     "lod_pin": lod_pin,
     "lod_measure": lod_measure,
     "lod_loops": lod_loops,
+    "lod_diagnose": lod_diagnose,
+    "lod_create_strand": lod_create_strand,
+    "lod_extract_shell": lod_extract_shell,
+    "lod_material": lod_material,
     "lod_status": lod_status,
     "lod_reset": lod_reset,
 }

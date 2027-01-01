@@ -10,9 +10,9 @@ from server._core import call_blender, mcp
 from ._common import pretty, tag, unknown
 
 _OPS = [
-    "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
-    "from_skeleton", "tag", "set_level",
-    "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "profile", "view", "status", "reset",
+    "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+    "from_skeleton", "tag", "set_level", "material",
+    "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "diagnose", "profile", "view", "status", "reset",
 ]
 
 
@@ -79,9 +79,9 @@ def _fmt_window(d: dict) -> str:
 @mcp.tool(name="lod")
 def lod_tool(
     op: Literal[
-        "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
-        "from_skeleton", "tag", "set_level",
-        "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "profile", "view", "status", "reset",
+        "init", "create_box", "loft", "create_strand", "extract_shell", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+        "from_skeleton", "tag", "set_level", "material",
+        "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "diagnose", "profile", "view", "status", "reset",
     ] = "status",
     target: tag(str, "Target mesh object name (empty = active).") = "",
     name: tag(str, "[create_box/from_skeleton/tag] new object name or region tag name.") = "",
@@ -158,6 +158,19 @@ def lod_tool(
     flatten: tag(str, "[edit] JSON bool/float/{verts,normal,offset_mm,center_mm,strength,side,facing} planar flatten.") = "",
     crease_line: tag(str, "[edit] JSON dict or list of {points,radius_mm,depth_mm,pinch,normal,facing,profile} crease/ridge carve.") = "",
     grab: tag(str, "[edit] JSON dict or list of {anchor, delta_mm, push_mm, scale, radius_mm, metric:'geodesic'|'euclidean', falloff} soft sculpt.") = "",
+    conform: tag(str, "[edit] JSON {target_object, min_clearance_mm, mode:'outside'|'shrinkwrap'|'band', strength} clearance wrap.") = "",
+    clear_deltas: tag(bool, "[edit] clear stored finer-level deltas inside the active window.") = False,
+    damp_deltas: tag(float, "[edit] scale stored finer-level deltas inside the active window by 0..1.") = None,
+    against: tag(str, "[diagnose] optional comma-list of objects to check inter-mesh clearance/penetration against.") = "",
+    points_mm: tag(str, "[create_strand] JSON list of 3D polyline spine points [[x,y,z],...] in mm.") = "",
+    width_mm: tag(str, "[create_strand] scalar or JSON list of strand widths along spine in mm.") = "",
+    thickness_mm: tag(str, "[create_strand/extract_shell] strand thickness or shell solidify thickness in mm.") = "",
+    strand_profile: tag(str, "[create_strand] diamond | crescent | flat | oval.") = "diamond",
+    align_to_object: tag(str, "[create_strand] optional reference mesh name to align strand normals/clearance to.") = "",
+    offset_mm: tag(float, "[extract_shell] outward normal offset in mm.") = 4.0,
+    flare_bottom_mm: tag(float, "[extract_shell] optional outward bottom flare in mm.") = 0.0,
+    color: tag(str, "[material] JSON [r,g,b] or [r,g,b,a] base color (0..1).") = "",
+    roughness: tag(float, "[material] Principled roughness (default 0.55).") = 0.55,
     creases: tag(str, "[edit] JSON {'a,b': sharpness} or [[a,b,sharpness],...] semi-sharp Catmull-Clark edge creases.") = "",
     crease_border: tag(float, "[edit] set semi-sharp edge crease weight along the window's border loop.") = None,
     smooth_iters: tag(int, "[edit] Laplacian relax passes inside the window.") = 0,
@@ -397,6 +410,12 @@ def lod_tool(
         }
         if grab:
             p["grab"] = _maybe_json(grab)
+        if conform:
+            p["conform"] = _maybe_json(conform)
+        if clear_deltas:
+            p["clear_deltas"] = True
+        if damp_deltas is not None:
+            p["damp_deltas"] = damp_deltas
         if set_coords:
             p["set"] = _maybe_json(set_coords)
         if delta:
@@ -446,6 +465,42 @@ def lod_tool(
 
     if o == "loops":
         return pretty(call_blender("lod_loops", {"target": target, "level": level, "edge": _maybe_json(edge)}))
+
+    if o == "diagnose":
+        return pretty(call_blender("lod_diagnose", {"target": target, "level": level, "against": against}))
+
+    if o == "create_strand":
+        p = {
+            "name": name or target or "LODStrand",
+            "points_mm": _maybe_json(points_mm),
+            "profile": strand_profile,
+            "levels": levels,
+            "mirror_x": mirror_x,
+        }
+        if width_mm:
+            p["width_mm"] = _maybe_json(width_mm)
+        if thickness_mm:
+            p["thickness_mm"] = _maybe_json(thickness_mm)
+        if align_to_object:
+            p["align_to_object"] = align_to_object
+        return pretty(call_blender("lod_create_strand", p))
+
+    if o == "extract_shell":
+        p = {
+            "source": target, "name": name or f"{target}_Shell",
+            "region": region, "offset_mm": offset_mm,
+            "thickness_mm": float(_maybe_json(thickness_mm) or 3.0),
+            "flare_bottom_mm": flare_bottom_mm, "levels": levels,
+        }
+        if z_range_mm:
+            p["z_range_mm"] = _maybe_json(z_range_mm)
+        return pretty(call_blender("lod_extract_shell", p))
+
+    if o == "material":
+        p = {"target": target, "name": name or f"Mat_{target}", "region": region, "roughness": roughness}
+        if color:
+            p["color"] = _maybe_json(color)
+        return pretty(call_blender("lod_material", p))
 
     if o == "view":
         p = {

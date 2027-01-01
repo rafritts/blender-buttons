@@ -1846,16 +1846,17 @@ def lod_focus_sheet(params=None):
                     cands.append((1, pw, f"f{fi}", (0.35, 1.0, 0.45), 2))
 
             cands.sort(key=lambda x: x[0])
-            placed_px = []
+            placed_boxes = []
             pts_out = []
-            min_sep2 = 22.0 * 22.0
             for _prio, pw, lbl, col, rad in cands:
                 ndc = world_to_camera_view(scene, cam_obj, pw)
                 if ndc.z <= 0.0:
                     continue
                 px = float(ndc.x) * tile_size
                 py = (1.0 - float(ndc.y)) * tile_size
-                if px < 10 or px > tile_size - 38 or py < 24 or py > tile_size - 10:
+                box_w = len(lbl) * 6 + 8
+                box_h = 13
+                if px < 10 or px + box_w > tile_size - 6 or py < 24 or py > tile_size - 10:
                     continue
                 # Occlusion check against proxy mesh
                 if bvh_proxy is not None:
@@ -1865,9 +1866,10 @@ def lod_focus_sheet(params=None):
                         hit_loc, _hn, _hi, hit_d = bvh_proxy.ray_cast(cam_pos_w, ray_v / ray_d, ray_d)
                         if hit_loc is not None and hit_d < ray_d - max(patch_diag * 0.025, 0.0015):
                             continue
-                if any((px - ox) ** 2 + (py - oy) ** 2 < min_sep2 for ox, oy in placed_px):
+                bx0, by0, bx1, by1 = px - 2, py - 7, px + rad + box_w, py + box_h - 4
+                if any(not (bx1 < ox0 or bx0 > ox1 or by1 < oy0 or by0 > oy1) for ox0, oy0, ox1, oy1 in placed_boxes):
                     continue
-                placed_px.append((px, py))
+                placed_boxes.append((bx0, by0, bx1, by1))
                 pts_out.append({"x": px, "y": py, "r": rad, "color": col, "label": lbl})
                 if len(pts_out) >= 48:
                     break
