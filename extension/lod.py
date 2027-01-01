@@ -814,14 +814,15 @@ def _compute_window_frame(V, faces, win_faces, border_verts, win_verts, frame_mo
         y_cand = ref - float(np.dot(ref, Z)) * Z
     Y = y_cand / max(float(np.linalg.norm(y_cand)), 1e-12)
 
-    # Deterministic sign stabilization for Y (prefer +Y, then +Z, then +X)
+    # Deterministic sign stabilization for Y (prefer +Z world-up first so vertical
+    # character/face/body patches always view right-side up, then +Y, then +X!)
     for ref in (
-        np.array([0.0, 1.0, 0.0]),
         np.array([0.0, 0.0, 1.0]),
+        np.array([0.0, 1.0, 0.0]),
         np.array([1.0, 0.0, 0.0]),
     ):
         d = float(np.dot(Y, ref))
-        if abs(d) > 0.15:
+        if abs(d) > 0.25:
             if d < 0:
                 Y = -Y
             break
