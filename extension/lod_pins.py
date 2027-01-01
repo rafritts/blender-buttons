@@ -322,12 +322,30 @@ def lod_pin(params, resolve_obj, load_lod, save_lod, eval_fn):
         save_lod(obj, data)
         return {"success": True, "object": obj.name, "removed": removed, "remaining": len(pins_store)}
 
+    if action == "auto_strand":
+        V_d = eval_res["V"][disp_lvl]
+        if len(V_d) == 0:
+            return {"error": f"Object '{obj.name}' has no vertices"}
+        # Root = highest Z, Tip = lowest Z, Mid = closest vertex to midpoint Z
+        idx_top = int(np.argmax(V_d[:, 2]))
+        idx_bot = int(np.argmin(V_d[:, 2]))
+        z_mid = 0.5 * (float(V_d[idx_top, 2]) + float(V_d[idx_bot, 2]))
+        idx_mid = int(np.argmin(np.abs(V_d[:, 2] - z_mid)))
+        added = {}
+        for pname, p_m in (("root", V_d[idx_top]), ("mid", V_d[idx_mid]), ("tip", V_d[idx_bot])):
+            rec = _bind_pin_at_point(eval_res, disp_lvl, p_m)
+            pins_store[pname] = rec
+            p_eval = eval_pin_pos_m(eval_res, rec)
+            added[pname] = [round(float(c) * 1000.0, 2) for c in p_eval]
+        save_lod(obj, data)
+        return {"success": True, "object": obj.name, "added": added, "total_pins": len(pins_store)}
+
     if action == "set":
         specs = params.get("pins")
         if specs is None:
             # Single-pin convenience form
             if not params.get("name"):
-                return {"error": "pin set requires `pins` list or `name` + (`pos_mm` or `vert`)"}
+                return {"error": "pin set requires `pins` list/dict or `name` + (`pos_mm` or `vert`)"}
             specs = [{
                 "name": params["name"],
                 "pos_mm": params.get("pos_mm"),
@@ -336,7 +354,19 @@ def lod_pin(params, resolve_obj, load_lod, save_lod, eval_fn):
                 "mirror_x": params.get("mirror_x", False),
             }]
         elif isinstance(specs, dict):
-            specs = [specs]
+            if "name" in specs:
+                specs = [specs]
+            else:
+                # Natural {pin_name: [x,y,z] | {"pos_mm": ...}} dict matching `list` output!
+                norm = []
+                for k_name, v_spec in specs.items():
+                    if isinstance(v_spec, (list, tuple)) and len(v_spec) == 3:
+                        norm.append({"name": str(k_name), "pos_mm": list(v_spec)})
+                    elif isinstance(v_spec, dict):
+                        item = dict(v_spec)
+                        item.setdefault("name", str(k_name))
+                        norm.append(item)
+                specs = norm
 
         added = {}
         for sp in specs:
