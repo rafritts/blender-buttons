@@ -413,6 +413,8 @@ def lod_loft(params, sync_fn):
         bm.faces.new([bv[i] for i in f])
     if cap_start != "open" and cap_end != "open":
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.verts.index_update()
+    bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
     v0 = [[round(float(v.co.x), 6), round(float(v.co.y), 6), round(float(v.co.z), 6)] for v in bm.verts]
@@ -477,6 +479,9 @@ def _bm_from_l0(data):
 def _commit_l0_bm(obj, data, bm, orig_tags, sync_fn, recalc_normals=True):
     if recalc_normals:
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
     new_v0 = [[round(float(v.co.x), 6), round(float(v.co.y), 6), round(float(v.co.z), 6)] for v in bm.verts]
@@ -593,6 +598,7 @@ def lod_inset(params, resolve_obj, load_lod, sync_fn, parse_int_list):
                 if t_in:
                     orig_tags.setdefault(sf, set()).add(t_in)
 
+    bm.faces.index_update()
     bm.faces.ensure_lookup_table()
     inner_ids = sorted({f.index for f in inner_face_objs if f.is_valid})
     rim_ids = sorted({f.index for f in rim_face_objs if f.is_valid})
@@ -712,6 +718,7 @@ def lod_loop_cut(params, resolve_obj, load_lod, sync_fn):
             if inherited:
                 orig_tags[nf] = inherited
 
+    bm.verts.index_update()
     new_verts = [g.index for g in res.get("geom_inner", []) if isinstance(g, bmesh.types.BMVert) and g.is_valid]
     _ev, lvls, tags_out, had_deltas = _commit_l0_bm(obj, data, bm, orig_tags, sync_fn)
     bm.free()
@@ -791,6 +798,9 @@ def lod_delete_faces(params, resolve_obj, load_lod, sync_fn, parse_int_list):
     if loose_v:
         bmesh.ops.delete(bm, geom=loose_v, context='VERTS')
 
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
@@ -866,6 +876,9 @@ def lod_bridge(params, resolve_obj, load_lod, sync_fn, parse_int_list):
                 if 0 <= fi < len(faces_b):
                     orig_tags.setdefault(faces_b[fi], set()).add(full_t)
 
+    bm.verts.index_update()
+    bm.edges.index_update()
+    bm.faces.index_update()
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
