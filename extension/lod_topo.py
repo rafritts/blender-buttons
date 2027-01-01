@@ -1374,7 +1374,9 @@ def lod_bridge(params, resolve_obj, load_lod, sync_fn, parse_int_list):
         lp_b = lp_b[best_s:] + lp_b[:best_s]
         pts_b = np.roll(pts_b, -best_s, axis=0)
 
-        rings = [[bm.verts[vi] for vi in lp_a]]
+        ring_a = [bm.verts[vi] for vi in lp_a]
+        ring_b = [bm.verts[vi] for vi in lp_b]
+        rings = [ring_a]
         for seg_i in range(1, segments):
             t = seg_i / float(segments)
             mid_ring = []
@@ -1382,7 +1384,7 @@ def lod_bridge(params, resolve_obj, load_lod, sync_fn, parse_int_list):
                 p = (1.0 - t) * pts_a[k] + t * pts_b[k]
                 mid_ring.append(bm.verts.new((float(p[0]), float(p[1]), float(p[2]))))
             rings.append(mid_ring)
-        rings.append([bm.verts[vi] for vi in lp_b])
+        rings.append(ring_b)
 
         for ri in range(len(rings) - 1):
             r0, r1 = rings[ri], rings[ri + 1]

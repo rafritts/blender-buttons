@@ -2,14 +2,21 @@
 
 ## Continuous Mesh Loop (`lod` — Multiresolution Local-Frame Authoring)
 
-1. **Bootstrap LOD 0 cleanly:** Create a subdivided base cage (`lod op=create_box`) + grow branching parts (`lod op=branch` with `inset`, `segments`, and `tag_name`), generate from a 1D bone graph (`lod op=from_skeleton`), or promote any `bmesh` cage (`lod op=init levels=2`).
-2. **Work at every LOD in ~15–60 vert local-frame windows (`lod op=open` / `zoom` / `up`):**
-   - Select by semantic region (`region="index"`), junction seam (`seam="thumb,palm"`), or explicit faces (`faces="4,5"`).
-   - Every window reports vertices in **true millimeters** inside a deterministic local frame (`auto-protrusion` for limbs/fingers, `auto-patch` with `+Z` outward normal for surface patches and seams).
-   - Call `lod op=view` to inspect a 2×2 sheet highlighting the active patch in coral-amber over neutral clay with quad wireframe and RGB local axes (`+X` red, `+Y` green, `+Z` blue).
-3. **Edit at any LOD — finer details follow along (`lod op=edit`):**
-   - Use `set_coords`, `delta`, `push` (along outward normal), `translate`/`scale`/`rotate_deg` (with border falloff), and `smooth_iters`.
-   - Every finer level stores tangent-frame offsets relative to its smooth subdivided parent, so coarse edits carry all finer detail smoothly with zero T-junctions and zero discarded work.
+1. **Build clean all-quad LOD 0 topology (zero raw-coordinate dead-reckoning):**
+   - `lod op=loft`: asymmetric multi-station elliptical/pleated tubes (`rx_mm`, `ry_front_mm`, `ry_back_mm`, `pleat_count`, Coons all-quad caps).
+   - `lod op=create_box`, `branch` (`inset`, `segments`, `roundness`, `mirror_x`), `inset`, `loop_cut`, `delete_faces`, `bridge` (single-object OR join+bridge two LOD objects into one watertight manifold).
+   - `lod op=create_strand`: 3D curve-lofted tapered quad strands/ribbons (hair clumps, bangs, lashes, lapels) with `align_to_object`, `clearance_mm`, `mirror_x=True`, and automatic `root`/`mid`/`tip` surface pins.
+   - `lod op=extract_shell`: solidified/offset/flared all-quad garment/armor shells extracted from any body region, `z_range_mm`, or oriented `plane_range` (`{origin_mm, axis, range_mm}`).
+2. **Anchor landmarks & ground visually (`pin`, `measure`, `view`, `profile`, `loops`):**
+   - Attach persistent barycentric landmarks (`lod op=pin action=set` with `{name: [x,y,z]}` or `mirror_x=True`, or `action=auto_strand` for `root`/`mid`/`tip`) — pins ride seamlessly across ALL L0..L4 edits!
+   - Audit proportions & exact L/R symmetry with `lod op=measure` and `lod op=profile`, or render a 0H..7H turnaround grid via `inspect op=turnaround preset="proportions" grid_heads=True`.
+   - Call `lod op=view annotate="verts+pins" context_objects="..."` to read exact occlusion-culled vertex IDs & landmarks straight off 3D close-ups — zero coordinate guessing.
+3. **Make surgical, casual edits at ANY LOD — finer details & linked objects follow along (`lod op=edit`):**
+   - **One-shot inline scoping:** call `lod op=edit` directly with `target`, `level` (`0..max` or `"display"`/`-1`), and `around="pin:..."`, `region`, `seam`, `z_range_mm`, or `plane_range` (defaults to object axes with centroid pivot for `scale`/`rotate_deg`).
+   - **Sculpting & sharpening primitives:** geodesic `grab` (`anchor="pin:..."` or `[x,y,z]`), `crease_line` (supports `edge_path`, `pin:` waypoints, and `project_to_surface=True`), `creases_path` (semi-sharp Catmull-Clark creases along geodesic vertex path), `relax_iters` (volume-preserving tangential smooth), `flatten`, `pivot` + `blend_radius_mm` joint rotation, `conform` (`"outside"|"shrinkwrap"|"band"` BVH clearance), `clear_deltas`/`damp_deltas`.
+   - **Universal `mirror_x=True`:** works identically on single symmetric meshes (fast sparse KDTree at L1..L3, topological BFS at L0) AND automatically mirrors sibling `_L`/`_R` twin objects (`Eyelash_L` → `Eyelash_R`, `Hair_Side1_L` → `Hair_Side1_R`, `Outfit_Boot_L` → `Outfit_Boot_R`)!
+   - **Multi-object delta-field propagation:** pass `propagate_to="Outfit_*,Hair_*"` (soft IDW follow) and `rigid_follow="Eyeball_*,Hair_Clip_*"` (rigid socket follow) so clothes, hair, lashes, and eyeballs move seamlessly with macro `Body` edits!
+   - **Symmetry recovery & multi-part diagnostics:** `lod op=symmetrize` (with `rebuild_half=True` to mirror clean `+X` half while preserving all L1..Lmax fine deltas, creases, and pins) and batch wildcard `lod op=diagnose target="Outfit_*" against="Body"` for sub-second self-intersection & clearance audits.
 
 ## Phased Scripting Loop (`exec`)
 

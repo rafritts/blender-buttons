@@ -380,6 +380,273 @@ qr_mb = run("quality_report", targets="MultiBranch")
 check("multi-face 2x2 branch has 0 loose verts and passes validate",
       vr_mb.get("passed") is True and qr_mb["reports"][0]["loose_verts"] == 0, (vr_mb, qr_mb["reports"][0]))
 
+print("== 11. Topology construction: lod_loft, inset, loop_cut, delete_faces, bridge, profile ==")
+reset_empty()
+# Loft asymmetric torso-like tube + bridge to a separate lofted neck object
+r_torso = run(
+    "lod_loft",
+    name="LoftTorso",
+    sides=12,
+    levels=2,
+    cap_start=True,
+    cap_end=False,
+    tag="torso",
+    sections=[
+        {"center_mm": [0, 0, 0], "rx_mm": 90, "ry_front_mm": 70, "ry_back_mm": 80, "tag": "hip"},
+        {"center_mm": [0, 0, 120], "rx_mm": 70, "ry_front_mm": 55, "ry_back_mm": 60, "tag": "waist"},
+        {"center_mm": [0, 0, 240], "rx_mm": 100, "ry_front_mm": 78, "ry_back_mm": 72, "tag": "chest"},
+        {"center_mm": [0, 0, 300], "rx_mm": 40, "ry_front_mm": 40, "ry_back_mm": 40, "tag": "neck_base"},
+    ],
+)
+check("lod_loft asymmetric torso succeeded", r_torso.get("success"), r_torso)
+r_head = run(
+    "lod_loft",
+    name="LoftHead",
+    sides=12,
+    levels=2,
+    cap_start=False,
+    cap_end=True,
+    tag="head",
+    sections=[
+        {"center_mm": [0, 0, 360], "rx_mm": 40, "ry_mm": 40, "tag": "neck_top"},
+        {"center_mm": [0, 0, 440], "rx_mm": 75, "ry_mm": 85, "tag": "skull"},
+    ],
+)
+check("lod_loft open-bottom head succeeded", r_head.get("success"), r_head)
+r_br = run("lod_bridge", target="LoftTorso", other_target="LoftHead", segments=2, tag="neck_bridge")
+check("lod_bridge joined & bridged two LOD objects into one manifold", r_br.get("success") and "LoftHead" not in bpy.data.objects, r_br)
+vr_lt = run("validate_run", targets="LoftTorso")
+check("bridged LoftTorso passes validate (watertight, outward normals)", vr_lt.get("passed") is True, vr_lt)
+
+# Test inset + loop_cut + delete_faces on a clean box
+r_ib = run("lod_create_box", name="TopoBox", size_mm=[100, 100, 100], nx=2, ny=2, nz=2, levels=2, tag="box", on_floor=True)
+bpy.data.objects["TopoBox"].location.x = 0.35
+bpy.context.view_layer.update()
+top_f0 = r_ib["side_faces"]["top"][0]
+r_ins = run("lod_inset", target="TopoBox", faces=str(top_f0), thickness_frac=0.25, tag="socket", mirror_x=True)
+check("lod_inset(mirror_x=True) succeeded without stale-ref error", r_ins.get("success") and len(r_ins.get("inner_faces_l0", [])) >= 2, r_ins)
+d_tb = lod_mod._load_lod(bpy.data.objects["TopoBox"])
+f_sample = d_tb["f0"][0]
+r_lc = run("lod_loop_cut", target="TopoBox", edge=[f_sample[0], f_sample[1]], cuts=1)
+check("lod_loop_cut inserted clean quad edge loop", r_lc.get("success"), r_lc)
+r_df = run("lod_delete_faces", target="TopoBox", faces=str(r_ins["inner_faces_l0"][0]))
+check("lod_delete_faces opened clean boundary loop", r_df.get("success") and r_df.get("deleted_faces_l0") == 1, r_df)
+r_prof = run("lod_profile", target="LoftTorso", axis="Z", steps=6, head_h_mm=150.0)
+check("lod_profile returned multi-station cross-section measurements", r_prof.get("success") and len(r_prof.get("slices", [])) == 6, r_prof)
+
+print("== 12. Pins, auto_strand, measure, loops, geodesic grab, project_to_surface, level='display', centroid pivot ==")
+# Pin via both list form (with mirror_x) and natural {name: [x,y,z]} dict form!
+r_p1 = run("lod_pin", target="LoftTorso", action="set", pins=[
+    {"name": "chest_L", "pos_mm": [75, -60, 240], "mirror_x": True},
+    {"name": "waist_L", "pos_mm": [70, 0, 120], "mirror_x": True},
+])
+check("lod_pin set list + mirror_x created L/R pairs", r_p1.get("success") and "chest_R" in r_p1["added"], r_p1)
+r_p2 = run("lod_pin", target="LoftTorso", action="set", pins={"crown": [0, 0, 440], "chin": [0, -85, 390]})
+check("lod_pin set accepts natural {name: [x,y,z]} dict", r_p2.get("success") and "crown" in r_p2["added"], r_p2)
+r_m = run("lod_measure", target="LoftTorso", head_h_mm=150.0)
+check("lod_measure reports exact 0.0mm L/R symmetry",
+      r_m.get("success") and r_m["symmetry"]["chest"]["asym_mm"] < 0.1 and r_m["symmetry"]["waist"]["asym_mm"] < 0.1, r_m)
+
+# One-shot inline lod_edit with around="pin:...", grab (anchor & anchor_mm), relax_iters, level="display"
+r_g1 = run(
+    "lod_edit",
+    target="LoftTorso",
+    level="display",
+    around="pin:chest_L",
+    radius_mm=45.0,
+    grab={"anchor": "pin:chest_L", "delta_mm": [0.0, -8.0, 4.0], "radius_mm": 35.0},
+    relax_iters=2,
+    mirror_x=True,
+)
+check("one-shot inline lod_edit (level='display', around='pin:...', grab, relax_iters, mirror_x) ok",
+      r_g1.get("success") and r_g1["level"] == 2 and r_g1["moved_verts"] > 10, r_g1)
+
+# Crease_line with project_to_surface=True (waypoints 25mm off surface still hit cleanly!) + anchor_mm alias
+r_cl_p = run(
+    "lod_edit",
+    target="LoftTorso",
+    level=-1,
+    z_range_mm=[150, 290],
+    y_range_mm=[-120, 0],
+    crease_line={"points": [[10, -110, 260], [60, -110, 230]], "radius_mm": 18.0, "depth_mm": -2.5, "project_to_surface": True},
+    mirror_x=True,
+)
+check("crease_line(project_to_surface=True) + level=-1 carved surface cleanly",
+      r_cl_p.get("success") and r_cl_p["moved_verts"] > 10, r_cl_p)
+
+# Verify frame="object" scale pivots around window centroid (NOT floor origin [0,0,0]!)
+run("lod_create_box", name="ElevatedBox", size_mm=[40, 40, 40], nx=1, ny=1, nz=1, levels=1, tag="eb")
+obj_eb = bpy.data.objects["ElevatedBox"]
+d_eb = lod_mod._load_lod(obj_eb)
+# Shift all L0 verts up to Z=1500mm (like an eyeball or hair clip!)
+for v in d_eb["v0"]:
+    v[2] += 1.5
+lod_mod._sync_blender_mesh(obj_eb, d_eb)
+r_sc_eb = run("lod_edit", target="ElevatedBox", level=0, scale=[1.2, 1.2, 1.2], pin_border=False, falloff="none")
+ev_eb = lod_mod._evaluate_pyramid(lod_mod._load_lod(obj_eb))
+ctr_z_after = float(ev_eb["V"][0][:, 2].mean()) * 1000.0
+check("object-frame scale pivots around window centroid (Z stays ~1500mm, not 1800mm!)",
+      r_sc_eb.get("success") and abs(ctr_z_after - 1500.0) < 0.5, (ctr_z_after, r_sc_eb))
+
+# Test lod_loops edge-loop tracer + creases_path
+d_lt = lod_mod._load_lod(bpy.data.objects["LoftTorso"])
+e0 = [d_lt["f0"][0][0], d_lt["f0"][0][1]]
+r_lp = run("lod_loops", target="LoftTorso", level=0, edge=e0)
+check("lod_loops traced quad edge loop cleanly", r_lp.get("success") and len(r_lp.get("verts", [])) >= 4, r_lp)
+w_cp = run("lod_open", target="LoftTorso", level=1, around="pin:chest_L", radius_mm=50)
+v_pair = [w_cp["verts"][0]["id"], w_cp["verts"][-1]["id"]]
+r_cp = run("lod_edit", window_id=w_cp["window_id"], creases_path={"edge_path": v_pair, "sharpness": 1.2}, mirror_x=True)
+check("creases_path + mirror_x applied geodesic edge creases", r_cp.get("success") and r_cp["creased_edges"] >= 1, r_cp)
+
+print("== 13. lod_symmetrize (in-place AND rebuild_half=True preserving fine deltas, creases & pins) ==")
+# Intentionally break -X side geometry asymmetrically at L0, then heal completely via rebuild_half=True!
+r_break = run(
+    "lod_edit",
+    target="LoftTorso",
+    level=0,
+    x_range_mm=[-120, -15],
+    z_range_mm=[180, 280],
+    translate=[-25.0, 18.0, -12.0],
+    mirror_x=False,
+)
+check("asymmetric damage applied to -X side", r_break.get("success") and r_break["moved_verts"] > 0, r_break)
+m_broken = run("lod_measure", target="LoftTorso")
+check("lod_measure detected > 10mm asymmetry before rebuild_half", m_broken["symmetry"]["chest"]["asym_mm"] > 10.0, m_broken["symmetry"])
+
+r_sym = run("lod_symmetrize", target="LoftTorso", source_side="+X", rebuild_half=True)
+check("lod_symmetrize(rebuild_half=True) rebuilt mesh & preserved fine deltas + pins",
+      r_sym.get("success") and r_sym["symmetrized_fine"] > 0 and r_sym["rebound_pins"] >= 6, r_sym)
+m_healed = run("lod_measure", target="LoftTorso")
+check("rebuild_half restored exact 0.0mm L/R symmetry", m_healed["symmetry"]["chest"]["asym_mm"] < 0.05, m_healed["symmetry"])
+vr_sym = run("validate_run", targets="LoftTorso")
+check("LoftTorso remains watertight manifold after rebuild_half", vr_sym.get("passed") is True, vr_sym)
+
+print("== 14. Multi-mesh: create_strand, extract_shell, twin _L/_R auto-mirror, conform, diagnose, material, propagate_to ==")
+# Create mirrored hair-like strands with auto root/mid/tip pins
+r_st = run(
+    "lod_create_strand",
+    name="Strand_L",
+    points_mm=[[50, -65, 420], [75, -75, 340], [85, -80, 250]],
+    width_mm=[24, 20, 6],
+    thickness_mm=[10, 8, 3],
+    profile="diamond",
+    align_to_object="LoftTorso",
+    clearance_mm=3.0,
+    levels=2,
+    mirror_x=True,
+)
+check("lod_create_strand(mirror_x=True) created Strand_L + Strand_R with auto pins",
+      r_st.get("success") and "Strand_L" in bpy.data.objects and "Strand_R" in bpy.data.objects, r_st)
+p_sl = run("lod_pin", target="Strand_L", action="list")
+check("Strand_L received auto root/mid/tip pins", set(["root", "mid", "tip"]).issubset(set(p_sl["pins"].keys())), p_sl)
+
+# Edit Strand_L with mirror_x=True -> auto-mirrors sibling Strand_R!
+r_twin = run(
+    "lod_edit",
+    target="Strand_L",
+    level=0,
+    around="pin:tip",
+    radius_mm=100.0,
+    grab={"anchor": "pin:tip", "delta_mm": [15.0, -5.0, 5.0], "radius_mm": 80.0},
+    mirror_x=True,
+)
+p_sl2 = run("lod_pin", target="Strand_L", action="list")["pins"]["tip"]
+p_sr2 = run("lod_pin", target="Strand_R", action="list")["pins"]["tip"]
+sym_twin = math.dist([-p_sl2[0], p_sl2[1], p_sl2[2]], p_sr2)
+check("lod_edit(mirror_x=True) on _L strand auto-mirrored sibling Strand_R to <0.1mm",
+      r_twin.get("success") and r_twin.get("mirrored_partner") == "Strand_R" and sym_twin < 0.1, (r_twin, sym_twin))
+
+# Extract garment shell using oriented plane_range + rim_crease + persisted region material!
+r_sh = run(
+    "lod_extract_shell",
+    source="LoftTorso",
+    name="GarmentShell",
+    plane_range={"origin_mm": [0, 0, 120], "axis": [0, 0, 1], "range_mm": [-40, 110]},
+    offset_mm=4.0,
+    thickness_mm=3.0,
+    flare_bottom_mm=8.0,
+    rim_crease=1.5,
+    levels=2,
+)
+check("lod_extract_shell with plane_range succeeded", r_sh.get("success") and "GarmentShell" in bpy.data.objects, r_sh)
+r_mat = run("lod_material", target="GarmentShell", name="Mat_TestNavy", color=[0.1, 0.2, 0.4], roughness=0.5)
+check("lod_material assigned cleanly", r_mat.get("success") and r_mat["assigned_faces"] > 0, r_mat)
+
+# Conform GarmentShell & Strand_L cleanly outside LoftTorso (tests active conform + mirror_x!), then verify 0 clipping!
+r_cf_g = run(
+    "lod_edit",
+    target="GarmentShell",
+    level="display",
+    pin_border=False,
+    falloff="none",
+    conform={"target_object": "LoftTorso", "mode": "outside", "min_clearance_mm": 3.0, "max_search_mm": 60.0},
+)
+r_cf_s = run(
+    "lod_edit",
+    target="Strand_L",
+    level="display",
+    pin_border=False,
+    falloff="none",
+    conform={"target_object": "LoftTorso", "mode": "outside", "min_clearance_mm": 3.0, "max_search_mm": 60.0},
+    mirror_x=True,
+)
+check("active conform pushed GarmentShell & Strand_L/R cleanly outside LoftTorso",
+      r_cf_g.get("success") and r_cf_s.get("success") and r_cf_s.get("mirrored_partner") == "Strand_R", (r_cf_g, r_cf_s))
+
+# Batch wildcard lod_diagnose (target="Strand_*,GarmentShell", against="LoftTorso")
+r_diag = run("lod_diagnose", target="Strand_*,GarmentShell", against="LoftTorso", check_self=False)
+check("batch wildcard lod_diagnose audited all 3 objects with 0 clipping",
+      r_diag.get("success") and r_diag["batch"] is True and r_diag["checked_objects"] == 3 and r_diag["clipping_objects"] == 0, r_diag)
+
+# Second conform at smaller clearance must be a clean no-op (success=True, moved_verts=0 — never an error!)
+r_cf0 = run(
+    "lod_edit",
+    target="GarmentShell",
+    level="display",
+    pin_border=False,
+    falloff="none",
+    conform={"target_object": "LoftTorso", "mode": "outside", "min_clearance_mm": 1.0, "max_search_mm": 40.0},
+)
+check("no-op conform returns success=True with moved_verts=0",
+      r_cf0.get("success") is True and r_cf0["moved_verts"] == 0, r_cf0)
+
+# Multi-object delta-field propagation (`propagate_to` + `rigid_follow`)
+obj_gs = bpy.data.objects["GarmentShell"]
+gs_v0_b = lod_mod._evaluate_pyramid(lod_mod._load_lod(obj_gs))["V"][0]
+gs_waist_mask = (gs_v0_b[:, 2] >= 0.09) & (gs_v0_b[:, 2] <= 0.15)
+gs_x_before = float(gs_v0_b[gs_waist_mask, 0].max()) * 1000.0
+r_prop = run(
+    "lod_edit",
+    target="LoftTorso",
+    level=0,
+    around="pin:waist_L",
+    radius_mm=80.0,
+    grab={"anchor_mm": [70, 0, 120], "delta_mm": [12.0, 0.0, 0.0], "radius_mm": 65.0},
+    mirror_x=True,
+    propagate_to="GarmentShell",
+    rigid_follow="ElevatedBox",
+    follow_radius_mm=90.0,
+)
+gs_v0_a = lod_mod._evaluate_pyramid(lod_mod._load_lod(obj_gs))["V"][0]
+gs_x_after = float(gs_v0_a[gs_waist_mask, 0].max()) * 1000.0
+check("propagate_to carried GarmentShell waist along with LoftTorso L0 waist edit",
+      r_prop.get("success") and gs_x_after > gs_x_before + 3.0 and any(f["object"] == "GarmentShell" for f in r_prop.get("followed_objects", [])),
+      (gs_x_before, gs_x_after, r_prop.get("followed_objects")))
+
+print("== 15. Annotated lod_focus_sheet (verts+pins + context) & proportions turnaround_sheet ==")
+objs_b15 = set(bpy.data.objects.keys())
+mats_b15 = set(bpy.data.materials.keys())
+w_ann = run("lod_open", target="LoftTorso", level=1, around="pin:chest_L", radius_mm=55.0)
+ann_png = os.path.join(OUT_DIR, "lod_focus_annotated.png")
+r_ann = run("lod_focus_sheet", window_id=w_ann["window_id"], basis="window_lod", annotate="verts+pins", context_objects="Strand_L,GarmentShell", tile_size=256, samples=8, filepath=ann_png)
+check("annotated lod_focus_sheet (verts+pins + context) succeeded with zero leaks",
+      r_ann.get("success") and os.path.isfile(ann_png) and set(bpy.data.objects.keys()) == objs_b15 and set(bpy.data.materials.keys()) == mats_b15, r_ann)
+
+prop_png = os.path.join(OUT_DIR, "turnaround_props.png")
+r_tp = run("turnaround_sheet", style="shaded", preset="proportions", grid_heads=True, size=512, filepath=prop_png)
+check("turnaround_sheet(preset='proportions', grid_heads=True) succeeded",
+      r_tp.get("success") and os.path.isfile(prop_png) and os.path.getsize(prop_png) > 2000, r_tp)
+
 print(f"\nLOD E2E SUMMARY: {passed} passed, {len(failures)} failed")
 if failures:
     for lbl, det in failures:
