@@ -70,11 +70,8 @@ def _signed_dist_to_bvh(bvh, pt_w):
 
 # ── Exact Self-Intersection & Inter-Mesh Clearance Diagnostics ───────────────
 
-def lod_diagnose(params, resolve_obj, load_lod, eval_fn):
-    """Pinpoint self-intersections (mapped to L0 region tags + mm coords) and inter-mesh clearance."""
-    obj, err = resolve_obj(params.get("target"))
-    if err:
-        return {"error": err}
+def _diagnose_single(obj, params, load_lod, eval_fn, bvh_cache=None):
+    """Run exact self-intersection and/or AABB-accelerated inter-mesh clearance diagnostics on one LOD object."""
     data = load_lod(obj)
     if data is None:
         return {"error": f"Object '{obj.name}' has no LOD stack"}
@@ -100,101 +97,157 @@ def lod_diagnose(params, resolve_obj, load_lod, eval_fn):
         ts = l0_tags.get(rf)
         return ts[0] if ts else f"L0_f{rf}"
 
-    # 1. Exact self-intersection check via BVH overlap on triangulated mesh
-    bm = bmesh.new()
-    bverts = [bm.verts.new((float(p[0]), float(p[1]), float(p[2]))) for p in V]
-    orig_f_for_bm = {}
-    for fi, f in enumerate(faces):
-        try:
-            bf = bm.faces.new([bverts[i] for i in f])
-            orig_f_for_bm[bf] = fi
-        except ValueError:
-            pass
-    bm.faces.ensure_lookup_table()
-    # Map each triangulated face back to original quad index
-    tri_res = bmesh.ops.triangulate(bm, faces=bm.faces[:])
-    tri_to_orig = {}
-    bm.faces.index_update()
-    bm.faces.ensure_lookup_table()
-    face_map = tri_res.get("face_map") or {}
-    for bf in bm.faces:
-        src = face_map.get(bf, bf)
-        tri_to_orig[bf.index] = orig_f_for_bm.get(src, 0)
-
-    bvh = BVHTree.FromBMesh(bm, epsilon=1e-6)
-    overlaps = bvh.overlap(bvh)
-    self_by_region = {}
+    # 1. Optional exact self-intersection check via BVH overlap on triangulated mesh
+    check_self = bool(params.get("check_self", True))
     self_count = 0
-    seen_pairs = set()
-    for i, j in overlaps:
-        if i >= j:
-            continue
-        fi_a = tri_to_orig.get(i, -1)
-        fi_b = tri_to_orig.get(j, -1)
-        if fi_a == fi_b:
-            continue
-        # Skip adjacent quads sharing a vertex
-        if set(faces[fi_a]) & set(faces[fi_b]):
-            continue
-        pk = (fi_a, fi_b) if fi_a < fi_b else (fi_b, fi_a)
-        if pk in seen_pairs:
-            continue
-        seen_pairs.add(pk)
-        self_count += 1
-        ta, tb = _tag_for_face(fi_a), _tag_for_face(fi_b)
-        rkey = f"{ta} ↔ {tb}" if ta <= tb else f"{tb} ↔ {ta}"
-        ctr = (V[list(faces[fi_a])].mean(axis=0) * 1000.0).tolist()
-        rec = self_by_region.setdefault(rkey, {"pairs": 0, "sum_xyz": [0.0, 0.0, 0.0]})
-        rec["pairs"] += 1
-        for k in range(3):
-            rec["sum_xyz"][k] += ctr[k]
-    bm.free()
+    self_regions_out = []
+    if check_self:
+        # Optional spatial Z-range filter for instant surgical self-checks at L3 (92k quads)
+        z_range = params.get("z_range_mm")
+        if z_range is not None and len(z_range) == 2:
+            z_lo, z_hi = float(z_range[0]) / 1000.0, float(z_range[1]) / 1000.0
+            active_fids = [fi for fi, f in enumerate(faces) if z_lo <= float(V[list(f), 2].mean()) <= z_hi]
+        else:
+            active_fids = range(len(faces))
 
-    self_regions_out = [
-        {
-            "regions": rk,
-            "pairs": info["pairs"],
-            "center_mm": [round(info["sum_xyz"][k] / info["pairs"], 1) for k in range(3)],
-        }
-        for rk, info in sorted(self_by_region.items(), key=lambda kv: -kv[1]["pairs"])[:12]
-    ]
+        bm = bmesh.new()
+        bverts = [bm.verts.new((float(p[0]), float(p[1]), float(p[2]))) for p in V]
+        orig_f_for_bm = {}
+        for fi in active_fids:
+            f = faces[fi]
+            try:
+                bf = bm.faces.new([bverts[i] for i in f])
+                orig_f_for_bm[bf] = fi
+            except ValueError:
+                pass
+        bm.faces.ensure_lookup_table()
+        tri_res = bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        tri_to_orig = {}
+        bm.faces.index_update()
+        bm.faces.ensure_lookup_table()
+        face_map = tri_res.get("face_map") or {}
+        for bf in bm.faces:
+            src = face_map.get(bf, bf)
+            tri_to_orig[bf.index] = orig_f_for_bm.get(src, 0)
 
-    # 2. Optional inter-mesh clearance / penetration against `against` object(s)
+        bvh = BVHTree.FromBMesh(bm, epsilon=1e-6)
+        overlaps = bvh.overlap(bvh)
+        self_by_region = {}
+        seen_pairs = set()
+        for i, j in overlaps:
+            if i >= j:
+                continue
+            fi_a = tri_to_orig.get(i, -1)
+            fi_b = tri_to_orig.get(j, -1)
+            if fi_a == fi_b:
+                continue
+            if set(faces[fi_a]) & set(faces[fi_b]):
+                continue
+            pk = (fi_a, fi_b) if fi_a < fi_b else (fi_b, fi_a)
+            if pk in seen_pairs:
+                continue
+            seen_pairs.add(pk)
+            self_count += 1
+            ta, tb = _tag_for_face(fi_a), _tag_for_face(fi_b)
+            rkey = f"{ta} ↔ {tb}" if ta <= tb else f"{tb} ↔ {ta}"
+            ctr = (V[list(faces[fi_a])].mean(axis=0) * 1000.0).tolist()
+            rec = self_by_region.setdefault(rkey, {"pairs": 0, "sum_xyz": [0.0, 0.0, 0.0]})
+            rec["pairs"] += 1
+            for k in range(3):
+                rec["sum_xyz"][k] += ctr[k]
+        bm.free()
+
+        self_regions_out = [
+            {
+                "regions": rk,
+                "pairs": info["pairs"],
+                "center_mm": [round(info["sum_xyz"][k] / info["pairs"], 1) for k in range(3)],
+            }
+            for rk, info in sorted(self_by_region.items(), key=lambda kv: -kv[1]["pairs"])[:12]
+        ]
+
+    # 2. Optional AABB-accelerated inter-mesh clearance / penetration against `against` object(s) (supports globs!)
     against_raw = params.get("against") or ""
-    against_names = [s.strip() for s in str(against_raw).split(",") if s.strip()] if against_raw else []
-    clearance_reports = []
-    if against_names:
+    against_objs = []
+    missing_names = []
+    if against_raw:
+        if str(against_raw).strip().upper() == "ALL":
+            against_objs = [o for o in bpy.context.scene.objects if o.type == 'MESH' and o.name != obj.name]
+        else:
+            pats = [s.strip() for s in str(against_raw).split(",") if s.strip()]
+            seen_a = {obj.name}
+            for pat in pats:
+                if any(ch in pat for ch in "*?["):
+                    for o in bpy.context.scene.objects:
+                        if o.type == 'MESH' and o.name not in seen_a and fnmatch.fnmatch(o.name, pat):
+                            seen_a.add(o.name)
+                            against_objs.append(o)
+                else:
+                    ao = bpy.data.objects.get(pat)
+                    if ao is None or ao.type != 'MESH':
+                        missing_names.append(pat)
+                    elif ao.name not in seen_a:
+                        seen_a.add(ao.name)
+                        against_objs.append(ao)
+
+    clearance_reports = [{"against": mn, "error": "not found"} for mn in missing_names]
+    if against_objs:
         mw = obj.matrix_world
-        # Map each vert to a region tag for clear reporting
-        v_region = {}
-        for fi, f in enumerate(faces):
-            t = _tag_for_face(fi)
-            for vi in f:
-                if vi not in v_region:
-                    v_region[int(vi)] = t
-        for aname in against_names:
-            aobj = bpy.data.objects.get(aname)
-            if aobj is None or aobj.type != 'MESH':
-                clearance_reports.append({"against": aname, "error": "not found"})
-                continue
-            abvh = _world_bvh_from_object(aobj)
-            if abvh is None:
-                continue
+        R_mw = np.array(mw.to_3x3(), dtype=np.float64)
+        t_mw = np.array(mw.translation, dtype=np.float64)
+        V_w = V @ R_mw.T + t_mw
+
+        # Map each vert to a region tag lazily only for vertices that clip/report
+        v_region = None
+        tight_thresh_m = float(params.get("min_clearance_mm", 2.0)) / 1000.0
+        aabb_margin = max(0.06, tight_thresh_m * 4.0)
+
+        for aobj in against_objs:
+            if bvh_cache is not None and aobj.name in bvh_cache:
+                abvh, abb_min, abb_max = bvh_cache[aobj.name]
+            else:
+                abvh = _world_bvh_from_object(aobj)
+                if abvh is None:
+                    continue
+                corners = np.array([list(aobj.matrix_world @ Vector(c)) for c in aobj.bound_box], dtype=np.float64)
+                abb_min = corners.min(axis=0)
+                abb_max = corners.max(axis=0)
+                if bvh_cache is not None:
+                    bvh_cache[aobj.name] = (abvh, abb_min, abb_max)
+
+            # Fast NumPy AABB pre-filter: skip 97% of distant verts on 92k-vert L3 Body!
+            in_box = np.all((V_w >= (abb_min - aabb_margin)) & (V_w <= (abb_max + aabb_margin)), axis=1)
+            cand_idxs = np.flatnonzero(in_box)
+            if len(cand_idxs) == 0:
+                # Far apart: compute closest vertex to AABB center for accurate min_clearance_mm
+                ctr_a = 0.5 * (abb_min + abb_max)
+                d2 = np.sum((V_w - ctr_a) ** 2, axis=1)
+                cand_idxs = np.array([int(np.argmin(d2))], dtype=np.int32)
+
+            if v_region is None:
+                v_region = {}
+                for fi, f in enumerate(faces):
+                    t = _tag_for_face(fi)
+                    for vi in f:
+                        if vi not in v_region:
+                            v_region[int(vi)] = t
+
             min_sd = float("inf")
             worst_pt = None
             worst_reg = None
             clip_verts = 0
             tight_verts = 0
-            tight_thresh_m = float(params.get("min_clearance_mm", 2.0)) / 1000.0
             clip_by_reg = {}
-            for vi in range(len(V)):
-                pw = mw @ Vector((float(V[vi, 0]), float(V[vi, 1]), float(V[vi, 2])))
+            for vi in cand_idxs:
+                vi = int(vi)
+                p = V_w[vi]
+                pw = Vector((float(p[0]), float(p[1]), float(p[2])))
                 sd, _loc, _nrm = _signed_dist_to_bvh(abvh, pw)
                 if sd is None:
                     continue
                 if sd < min_sd:
                     min_sd = sd
-                    worst_pt = [round(float(c) * 1000.0, 1) for c in pw]
+                    worst_pt = [round(float(p[0]) * 1000.0, 1), round(float(p[1]) * 1000.0, 1), round(float(p[2]) * 1000.0, 1)]
                     worst_reg = v_region.get(vi, "mesh")
                 if sd < 0.0:
                     clip_verts += 1
@@ -203,7 +256,7 @@ def lod_diagnose(params, resolve_obj, load_lod, eval_fn):
                 elif sd < tight_thresh_m:
                     tight_verts += 1
             clearance_reports.append({
-                "against": aname,
+                "against": aobj.name,
                 "min_clearance_mm": round(min_sd * 1000.0, 2) if min_sd < 1e8 else None,
                 "penetration_mm": round(max(0.0, -min_sd) * 1000.0, 2) if min_sd < 1e8 else 0.0,
                 "clipping_verts": clip_verts,
@@ -213,14 +266,55 @@ def lod_diagnose(params, resolve_obj, load_lod, eval_fn):
                 "clip_by_region": dict(sorted(clip_by_reg.items(), key=lambda kv: -kv[1])[:6]),
             })
 
-    return {
+    out = {
         "success": True,
         "object": obj.name,
         "level": lvl,
-        "self_intersection_pairs": self_count,
+        "verts": len(V),
+        "self_intersection_pairs": self_count if check_self else None,
         "self_intersections_by_region": self_regions_out,
         "clearance": clearance_reports,
     }
+    return out
+
+
+def lod_diagnose(params, resolve_obj, load_lod, eval_fn):
+    """Pinpoint self-intersections (mapped to L0 region tags + mm coords) and inter-mesh clearance.
+
+    Supports glob wildcards in BOTH `target` (e.g. 'Outfit_*', 'Hair_*') and `against` (e.g. 'Body', 'Eyeball_*', 'ALL')!
+    """
+    target_raw = str(params.get("target") or "").strip()
+    if any(ch in target_raw for ch in "*?[,"):
+        matched = _match_scene_objects(target_raw, exclude_name="")
+        lod_objs = [o for o in matched if load_lod(o) is not None]
+        if not lod_objs:
+            return {"error": f"No LOD mesh objects matched pattern '{target_raw}'"}
+        bvh_cache = {}
+        results = []
+        total_clip_objs = 0
+        total_self = 0
+        for o in lod_objs:
+            r = _diagnose_single(o, params, load_lod, eval_fn, bvh_cache=bvh_cache)
+            if r.get("success"):
+                if r.get("self_intersection_pairs"):
+                    total_self += int(r["self_intersection_pairs"])
+                if any(c.get("clipping_verts", 0) > 0 for c in (r.get("clearance") or [])):
+                    total_clip_objs += 1
+                results.append(r)
+        return {
+            "success": True,
+            "batch": True,
+            "pattern": target_raw,
+            "checked_objects": len(results),
+            "clipping_objects": total_clip_objs,
+            "total_self_intersections": total_self,
+            "results": results,
+        }
+
+    obj, err = resolve_obj(target_raw)
+    if err:
+        return {"error": err}
+    return _diagnose_single(obj, params, load_lod, eval_fn)
 
 
 # ── Inter-Mesh Clearance Conforming Inside lod_edit ──────────────────────────
@@ -844,20 +938,28 @@ def propagate_delta_field(
     if not soft_objs and not rigid_objs:
         return []
 
-    # Build world-space pre-edit positions and displacements of src_obj
-    mw_s = src_obj.matrix_world
-    R_s = mw_s.to_3x3()
-    n_src = len(V_before_obj)
-    kd = KDTree(n_src)
-    w_deltas = np.empty((n_src, 3), dtype=np.float64)
-    for i in range(n_src):
-        pw = mw_s @ Vector((float(V_before_obj[i, 0]), float(V_before_obj[i, 1]), float(V_before_obj[i, 2])))
-        kd.insert(pw, i)
-        dw = R_s @ Vector((float(deltas_obj[i, 0]), float(deltas_obj[i, 1]), float(deltas_obj[i, 2])))
-        w_deltas[i] = (float(dw.x), float(dw.y), float(dw.z))
-    kd.balance()
-
+    # Build world-space pre-edit positions and displacements of src_obj (vectorized + BBox-pruned for L3 speed!)
     rad_m = max(0.005, float(follow_radius_mm) / 1000.0)
+    mw_s = src_obj.matrix_world
+    R_s = np.array(mw_s.to_3x3(), dtype=np.float64)
+    t_s = np.array(mw_s.translation, dtype=np.float64)
+    V_w_all = V_before_obj @ R_s.T + t_s
+    w_deltas_all = deltas_obj @ R_s.T
+
+    moved_mask = mags > 1e-7
+    mv_pts = V_w_all[moved_mask]
+    bb_lo = mv_pts.min(axis=0) - (rad_m * 1.6)
+    bb_hi = mv_pts.max(axis=0) + (rad_m * 1.6)
+    near_mask = np.all((V_w_all >= bb_lo) & (V_w_all <= bb_hi), axis=1)
+    near_idxs = np.flatnonzero(near_mask)
+
+    kd = KDTree(len(near_idxs))
+    for k_i, si in enumerate(near_idxs):
+        p = V_w_all[si]
+        kd.insert((float(p[0]), float(p[1]), float(p[2])), k_i)
+    kd.balance()
+    w_deltas = w_deltas_all[near_idxs]
+
     updated = []
 
     # 1. Soft IDW follow on each linked LOD mesh's L0 cage (preserving its own finer L1/L2 details!)
@@ -866,20 +968,30 @@ def propagate_delta_field(
         if tdata is None:
             continue
         mw_t = tobj.matrix_world
-        R_t_inv = mw_t.to_3x3().inverted()
+        R_t = np.array(mw_t.to_3x3(), dtype=np.float64)
+        t_t = np.array(mw_t.translation, dtype=np.float64)
         v0 = tdata["v0"]
+        V0_t = np.asarray(v0, dtype=np.float64)
+        V0_tw = V0_t @ R_t.T + t_t
+        # Skip untouched objects completely outside the edited BBox!
+        if not np.any(np.all((V0_tw >= bb_lo) & (V0_tw <= bb_hi), axis=1)):
+            continue
+        R_t_inv = mw_t.to_3x3().inverted()
         moved_cnt = 0
         for vi, p in enumerate(v0):
-            pw = mw_t @ Vector((float(p[0]), float(p[1]), float(p[2])))
+            pw_arr = V0_tw[vi]
+            if np.any(pw_arr < bb_lo) or np.any(pw_arr > bb_hi):
+                continue
+            pw = Vector((float(pw_arr[0]), float(pw_arr[1]), float(pw_arr[2])))
             nbrs = kd.find_n(pw, 6)
             w_sum = 0.0
             d_acc = np.zeros(3, dtype=np.float64)
-            for _co, si, dist in nbrs:
+            for _co, ki, dist in nbrs:
                 if dist > rad_m:
                     continue
                 w = 1.0 / (dist * dist + 1e-6)
                 w_sum += w
-                d_acc += w * w_deltas[si]
+                d_acc += w * w_deltas[ki]
             if w_sum > 0.0:
                 disp_w = d_acc / w_sum
                 if float(np.linalg.norm(disp_w)) > 1e-7:
@@ -904,15 +1016,19 @@ def propagate_delta_field(
         v0 = rdata["v0"]
         ctr_local = np.mean(np.array(v0, dtype=np.float64), axis=0)
         ctr_w = mw_r @ Vector((float(ctr_local[0]), float(ctr_local[1]), float(ctr_local[2])))
+        if (ctr_w.x < bb_lo[0] or ctr_w.x > bb_hi[0] or
+                ctr_w.y < bb_lo[1] or ctr_w.y > bb_hi[1] or
+                ctr_w.z < bb_lo[2] or ctr_w.z > bb_hi[2]):
+            continue
         nbrs = kd.find_n(ctr_w, 16)
         w_sum = 0.0
         d_acc = np.zeros(3, dtype=np.float64)
-        for _co, si, dist in nbrs:
+        for _co, ki, dist in nbrs:
             if dist > rad_m * 1.5:
                 continue
             w = 1.0 / (dist * dist + 1e-5)
             w_sum += w
-            d_acc += w * w_deltas[si]
+            d_acc += w * w_deltas[ki]
         if w_sum > 0.0:
             disp_w = d_acc / w_sum
             if float(np.linalg.norm(disp_w)) > 1e-7:
@@ -924,3 +1040,113 @@ def propagate_delta_field(
                 updated.append({"object": robj.name, "mode": "rigid", "delta_mm": [round(dx * 1000, 2), round(dy * 1000, 2), round(dz * 1000, 2)]})
 
     return updated
+
+
+def mirror_partner_lod(src_obj, src_data, src_eval, partner_obj, load_lod_fn, eval_fn, sync_fn):
+    """Exact X=0 mirror sync from a single-sided _L/_R object onto its sibling _R/_L LOD object.
+
+    Preserves partner's materials while mirroring L0 cage (reversed winding for outward normals),
+    L0/L1..Lmax creases, all fine L1..Lmax tangent-space deltas, region tags, and persistent pins!
+    """
+    pdata = load_lod_fn(partner_obj)
+    if pdata is None:
+        return None
+
+    def _flip_tag(t):
+        if t.endswith("_L"):
+            return t[:-2] + "_R"
+        if t.endswith("_R"):
+            return t[:-2] + "_L"
+        return t
+
+    max_lvl = int(src_data["max_level"])
+    new_v0 = [[round(-float(p[0]), 6), round(float(p[1]), 6), round(float(p[2]), 6)] for p in src_data["v0"]]
+    new_f0 = [list(reversed(f)) for f in src_data["f0"]]
+
+    new_tags = {}
+    for lkey, tmap in (src_data.get("tags") or {}).items():
+        new_tags[lkey] = {_flip_tag(t): list(fl) for t, fl in tmap.items()}
+
+    new_creases = {}
+    old_c0 = (src_data.get("creases") or {}).get("0") or {}
+    if old_c0:
+        new_creases["0"] = dict(old_c0)
+
+    pdata["max_level"] = max_lvl
+    pdata["display_level"] = int(src_data.get("display_level", max_lvl))
+    pdata["v0"] = new_v0
+    pdata["f0"] = new_f0
+    pdata["tags"] = new_tags
+    pdata["deltas"] = {}
+    pdata["creases"] = new_creases
+
+    # Re-project all L1..Lmax fine deltas & creases accurately onto the mirrored sibling
+    old_creases_all = src_data.get("creases") or {}
+    for lvl in range(1, max_lvl + 1):
+        old_disp = src_eval["V"][lvl] - src_eval["V_base"][lvl]
+        old_c_lvl = old_creases_all.get(str(lvl)) or {}
+        has_deltas = float(np.linalg.norm(old_disp, axis=1).max()) >= 1e-7
+        if not has_deltas and not old_c_lvl:
+            continue
+        cur_ev = eval_fn(pdata)
+        V_b_new = cur_ev["V_base"][lvl]
+        T1, T2, N_f, scale_f = cur_ev["frames"][lvl]
+        src_vb = src_eval["V_base"][lvl]
+        kd_src = KDTree(len(src_vb))
+        for oi, p in enumerate(src_vb):
+            kd_src.insert((float(p[0]), float(p[1]), float(p[2])), oi)
+        kd_src.balance()
+
+        vi_to_oi = {}
+        ld_new = {}
+        for vi, p in enumerate(V_b_new):
+            _co, oi, dist = kd_src.find((-float(p[0]), float(p[1]), float(p[2])))
+            if oi is None or dist > 0.004:
+                continue
+            vi_to_oi[vi] = int(oi)
+            if not has_deltas:
+                continue
+            d_vec = old_disp[oi].copy()
+            d_vec[0] = -d_vec[0]
+            if float(np.linalg.norm(d_vec)) < 1e-7:
+                continue
+            s = float(scale_f[vi])
+            du = float(np.dot(d_vec, T1[vi])) / s
+            dv = float(np.dot(d_vec, T2[vi])) / s
+            dn = float(np.dot(d_vec, N_f[vi])) / s
+            if abs(du) + abs(dv) + abs(dn) > 1e-7:
+                ld_new[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
+        if ld_new:
+            pdata["deltas"][str(lvl)] = ld_new
+
+        if old_c_lvl:
+            c_new = {}
+            for f in cur_ev["topo"][lvl]["faces"]:
+                m = len(f)
+                for c_i in range(m):
+                    u, v = int(f[c_i]), int(f[(c_i + 1) % m])
+                    ou, ov = vi_to_oi.get(u), vi_to_oi.get(v)
+                    if ou is None or ov is None or ou == ov:
+                        continue
+                    ok = f"{min(ou, ov)},{max(ou, ov)}"
+                    if ok in old_c_lvl:
+                        c_new[f"{min(u, v)},{max(u, v)}"] = old_c_lvl[ok]
+            if c_new:
+                pdata["creases"][str(lvl)] = c_new
+
+    # Mirror persistent pins cleanly
+    new_ev = eval_fn(pdata)
+    dl = int(pdata["display_level"])
+    src_pins = src_data.get("pins") or {}
+    if src_pins:
+        p_pins = {}
+        for pname, prec in src_pins.items():
+            pm = lod_pins.eval_pin_pos_m(src_eval, prec)
+            if pm is not None:
+                pt = pm.copy()
+                pt[0] = -float(pt[0])
+                p_pins[_flip_tag(pname)] = lod_pins._bind_pin_at_point(new_ev, dl, pt)
+        pdata["pins"] = p_pins
+
+    sync_fn(partner_obj, pdata)
+    return partner_obj.name

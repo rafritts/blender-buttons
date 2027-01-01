@@ -502,7 +502,12 @@ def lod_tool(
         return pretty(call_blender("lod_loops", {"target": target, "level": level, "edge": _maybe_json(edge)}))
 
     if o == "diagnose":
-        return pretty(call_blender("lod_diagnose", {"target": target, "level": level, "against": against}))
+        p = {"target": target, "against": against}
+        if level is not None:
+            p["level"] = level
+        if z_range_mm:
+            p["z_range_mm"] = _maybe_json(z_range_mm)
+        return pretty(call_blender("lod_diagnose", p))
 
     if o == "create_strand":
         p = {
