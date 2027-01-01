@@ -48,12 +48,14 @@ _FONT_5X7 = {
     "G": ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
     "H": ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
     "I": ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
+    "J": ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
     "K": ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
     "L": ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
     "M": ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
     "N": ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
     "O": ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
     "P": ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
+    "Q": ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
     "R": ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
     "S": ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
     "T": ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
@@ -76,6 +78,9 @@ _FONT_5X7 = {
     "9": ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
     "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
     "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+    ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
+    ":": ["00000", "01100", "01100", "00000", "01100", "01100", "00000"],
+    "_": ["00000", "00000", "00000", "00000", "00000", "00000", "11111"],
     " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 }
 
@@ -113,18 +118,52 @@ def _draw_label(canvas_topdown, text, x0, y0, scale=2):
         cx += char_w
 
 
-def _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=4):
+def _draw_overlay_items(tile_topdown, overlay):
+    """Draw projected ruler lines, crosshairs, dots, and text tags onto a single tile."""
+    if not overlay:
+        return
+    th, tw, _ = tile_topdown.shape
+    for hl in overlay.get("hlines") or []:
+        y = int(round(hl["y"]))
+        col = np.array(hl.get("color", (0.25, 0.88, 0.95)), dtype=np.float32)
+        alpha = float(hl.get("alpha", 0.55))
+        if 0 <= y < th:
+            tile_topdown[y, :, :3] = tile_topdown[y, :, :3] * (1.0 - alpha) + col * alpha
+            if hl.get("label"):
+                _draw_label(tile_topdown, hl["label"], 6, max(2, y - 10), scale=1)
+    for vl in overlay.get("vlines") or []:
+        x = int(round(vl["x"]))
+        col = np.array(vl.get("color", (0.95, 0.35, 0.35)), dtype=np.float32)
+        alpha = float(vl.get("alpha", 0.45))
+        if 0 <= x < tw:
+            tile_topdown[:, x, :3] = tile_topdown[:, x, :3] * (1.0 - alpha) + col * alpha
+    for pt in overlay.get("points") or []:
+        px, py = int(round(pt["x"])), int(round(pt["y"]))
+        rad = int(pt.get("r", 3))
+        col = np.array(pt.get("color", (1.0, 0.92, 0.2)), dtype=np.float32)
+        y0, y1 = max(0, py - rad), min(th, py + rad + 1)
+        x0, x1 = max(0, px - rad), min(tw, px + rad + 1)
+        if y1 > y0 and x1 > x0:
+            tile_topdown[y0:y1, x0:x1, :3] = col
+            tile_topdown[y0:y1, x0:x1, 3] = 1.0
+        if pt.get("label"):
+            _draw_label(tile_topdown, pt["label"], min(tw - 30, px + rad + 2), max(2, py - 6), scale=1)
+
+
+def _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=4, overlays=None):
     """Stitch N equal-sized PNG tiles into a labeled cols×rows contact sheet using pure numpy."""
     imgs = []
     tiles_topdown = []
     try:
-        for p in tile_paths:
+        for idx_p, p in enumerate(tile_paths):
             im = bpy.data.images.load(p, check_existing=False)
             imgs.append(im)
             w, h = im.size[0], im.size[1]
             arr = np.empty(w * h * 4, dtype=np.float32)
             im.pixels.foreach_get(arr)
             arr = arr.reshape((h, w, 4))[::-1, :, :].copy()
+            if overlays and idx_p < len(overlays) and overlays[idx_p]:
+                _draw_overlay_items(arr, overlays[idx_p])
             tiles_topdown.append(arr)
 
         th, tw, _ = tiles_topdown[0].shape
@@ -163,9 +202,9 @@ def _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=4):
                 pass
 
 
-def _compose_contact_sheet(tile_paths, labels, out_path, gap=4):
+def _compose_contact_sheet(tile_paths, labels, out_path, gap=4, overlays=None):
     """Stitch 4 equal-sized PNG tiles into a labeled 2x2 contact sheet using pure numpy."""
-    return _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=gap)
+    return _compose_grid_sheet(tile_paths, labels, out_path, cols=2, gap=gap, overlays=overlays)
 
 
 # ── Engine & Cycles helpers ───────────────────────────────────────────────────
@@ -455,6 +494,13 @@ def turnaround_sheet(params=None):
             ("TOP", 0.0, 86.0),
             ("3/4", 36.0, 26.0),
         ]
+    elif preset == "proportions":
+        angles = [
+            ("FRONT", 0.0, 0.0),
+            ("3/4", 35.0, 8.0),
+            ("SIDE", 90.0, 0.0),
+            ("BACK", 180.0, 0.0),
+        ]
     else:
         angles = [
             ("FRONT", 0.0, 12.0),
@@ -493,6 +539,57 @@ def turnaround_sheet(params=None):
     scene = bpy.context.scene
     vl = bpy.context.view_layer
     center, diag, corners = _union_eval_bounds(objs)
+
+    # Optional tight crop framing (for instant head/face/torso/hand/foot close-ups!)
+    crop_z = params.get("crop_z_mm")
+    crop_x = params.get("crop_x_mm")
+    crop_y = params.get("crop_y_mm")
+    focus_pt = params.get("focus_point_mm")
+    focus_rad = params.get("focus_radius_mm")
+    if focus_pt is not None and len(focus_pt) == 3:
+        fc = mathutils.Vector([float(c) / 1000.0 for c in focus_pt])
+        fr = max(0.01, float(focus_rad or 120.0) / 1000.0)
+        corners = [
+            fc + mathutils.Vector((sx * fr, sy * fr, sz * fr))
+            for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)
+        ]
+        center = fc
+        diag = (corners[-1] - corners[0]).length
+    elif crop_z is not None or crop_x is not None or crop_y is not None:
+        dg_c = bpy.context.evaluated_depsgraph_get()
+        pts_in = []
+        z0 = float(crop_z[0]) / 1000.0 if crop_z else -1e9
+        z1 = float(crop_z[1]) / 1000.0 if crop_z else 1e9
+        x0 = float(crop_x[0]) / 1000.0 if crop_x else -1e9
+        x1 = float(crop_x[1]) / 1000.0 if crop_x else 1e9
+        y0 = float(crop_y[0]) / 1000.0 if crop_y else -1e9
+        y1 = float(crop_y[1]) / 1000.0 if crop_y else 1e9
+        for o in objs:
+            if o.type != 'MESH':
+                continue
+            oe = o.evaluated_get(dg_c)
+            me = oe.to_mesh()
+            if me is None:
+                continue
+            mw_o = o.matrix_world
+            for v in me.vertices:
+                wp = mw_o @ v.co
+                if x0 <= wp.x <= x1 and y0 <= wp.y <= y1 and z0 <= wp.z <= z1:
+                    pts_in.append(wp)
+            oe.to_mesh_clear()
+        if pts_in:
+            lo_c = mathutils.Vector((min(p.x for p in pts_in), min(p.y for p in pts_in), min(p.z for p in pts_in)))
+            hi_c = mathutils.Vector((max(p.x for p in pts_in), max(p.y for p in pts_in), max(p.z for p in pts_in)))
+            center = (lo_c + hi_c) * 0.5
+            diag = max(0.02, (hi_c - lo_c).length)
+            corners = [
+                mathutils.Vector((cx, cy, cz))
+                for cx in (lo_c.x, hi_c.x) for cy in (lo_c.y, hi_c.y) for cz in (lo_c.z, hi_c.z)
+            ]
+
+    ruler_step_mm = params.get("ruler_step_mm")
+    if ruler_step_mm is None and params.get("grid_heads"):
+        ruler_step_mm = float(params.get("head_h_mm") or 240.0)
 
     # Save scene state to restore cleanly in finally
     saved = {
@@ -609,21 +706,49 @@ def turnaround_sheet(params=None):
             temp_objs.extend(_spawn_studio_rig(scene, center, diag))
 
         # Render 4 tiles
+        from bpy_extras.object_utils import world_to_camera_view
         tile_paths = []
         labels = []
+        tile_overlays = []
+        z_lo_all = min(c.z for c in corners)
+        z_hi_all = max(c.z for c in corners)
         for idx, (label, az, el) in enumerate(angles):
             dist = fit_camera_distance(
                 cam_data, corners, center, az, el, tile_size, tile_size, fill=fill
             )
             dir_from, _, _, _ = _camera_basis_from_angles(az, el)
             _aim_object_at(cam_obj, center + dir_from * dist, center)
+            bpy.context.view_layer.update()
             tp = os.path.join(tile_dir, f"tile_{idx}.png")
             scene.render.filepath = tp
             bpy.ops.render.render(write_still=True)
             tile_paths.append(tp)
             labels.append(label)
 
-        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path)
+            ov = None
+            if ruler_step_mm and float(ruler_step_mm) > 1.0 and abs(el) <= 15.0:
+                step_m = float(ruler_step_mm) / 1000.0
+                hlines = []
+                z_cur = 0.0 if z_lo_all <= 0.05 else z_lo_all
+                k_idx = 0
+                while z_cur <= z_hi_all + step_m * 0.5 and k_idx < 20:
+                    if z_cur >= z_lo_all - step_m * 0.25:
+                        p_w = mathutils.Vector((center.x, center.y, z_cur))
+                        ndc = world_to_camera_view(scene, cam_obj, p_w)
+                        py = (1.0 - float(ndc.y)) * tile_size
+                        if 10 < py < tile_size - 10:
+                            lbl = f"{k_idx}H" if params.get("grid_heads") else f"{int(round(z_cur*1000))}"
+                            hlines.append({"y": py, "label": lbl, "alpha": 0.42})
+                    z_cur += step_m
+                    k_idx += 1
+                vlines = []
+                if label in ("FRONT", "BACK"):
+                    ndc0 = world_to_camera_view(scene, cam_obj, mathutils.Vector((0.0, center.y, center.z)))
+                    vlines.append({"x": float(ndc0.x) * tile_size, "alpha": 0.35})
+                ov = {"hlines": hlines, "vlines": vlines}
+            tile_overlays.append(ov)
+
+        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path, overlays=tile_overlays)
         res_out = {
             "success": True,
             "filepath": out_path,

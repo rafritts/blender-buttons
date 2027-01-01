@@ -22,6 +22,8 @@ import mathutils
 import numpy as np
 from mathutils import Vector
 
+from . import lod_topo
+
 _LOD_PROP_KEY = "bb_lod_v1"
 
 # Active window stack (server-side attention per session)
@@ -1075,6 +1077,9 @@ def lod_branch(params):
 
     inset_frac = float(params.get("inset", 0.0))
     tag = (params.get("tag") or "").strip()
+    roundness = max(0.0, min(1.0, float(params.get("roundness", 0.0))))
+    open_tip = bool(params.get("open_tip", False))
+    mirror_x = bool(params.get("mirror_x", False))
     segments = params.get("segments")
     if not segments:
         length_mm = float(params.get("length_mm", 60.0))
@@ -1097,7 +1102,14 @@ def lod_branch(params):
         bm.free()
         return {"error": f"Invalid L0 face indices: {bad} (valid 0..{len(bm.faces)-1})"}
 
-    sel_faces = [bm.faces[fi] for fi in face_ids]
+    # Optional mirror_x: locate twin cap faces on opposite side of X=0 before modifying mesh
+    branch_groups = [(face_ids, False)]
+    if mirror_x:
+        mir_ids = lod_topo.mirror_face_ids_l0(bm, face_ids)
+        mir_only = [fi for fi in mir_ids if fi not in set(face_ids)]
+        if mir_only:
+            branch_groups.append((mir_only, True))
+
     # Track original tags on faces using a custom int/id mapping via original face object identity
     orig_tags_by_face = {}
     for tname, flist in (data.get("tags", {}).get("0") or {}).items():
@@ -1105,145 +1117,190 @@ def lod_branch(params):
             if 0 <= fi < len(bm.faces):
                 orig_tags_by_face.setdefault(bm.faces[fi], set()).add(tname)
 
-    branch_faces = set()
+    # Resolve BMFace object references upfront before topology mutations shift indices
+    resolved_groups = [([bm.faces[fi] for fi in g_ids], is_mir) for g_ids, is_mir in branch_groups]
+    branch_faces_by_tag = {}
+    all_tip_caps = []
 
-    # Optional inset on the root face(s) to create clean webbing/collar ring
-    if inset_frac > 1e-4:
-        # Compute average edge size of selected faces to map fractional inset (0..0.48) to thickness
-        edge_lens = [e.calc_length() for f in sel_faces for e in f.edges]
-        avg_e = sum(edge_lens) / max(len(edge_lens), 1)
-        thick = max(1e-5, min(0.45, inset_frac) * avg_e * 0.5)
-        res_in = bmesh.ops.inset_region(
-            bm,
-            faces=sel_faces,
-            thickness=thick,
-            depth=0.0,
-            use_boundary=True,
-            use_even_offset=True,
-            use_relative_offset=False,
-            use_outset=False,
-        )
-        # Newly created rim faces stay with the parent region tags
-        for rf in res_in.get("faces", []):
-            # Inherit tag from first selected face
-            for t in orig_tags_by_face.get(sel_faces[0], ()):
-                orig_tags_by_face.setdefault(rf, set()).add(t)
+    for sel_faces, is_mir in resolved_groups:
+        sel_faces = [f for f in sel_faces if f.is_valid]
+        if not sel_faces:
+            continue
+        sign_m = -1.0 if is_mir else 1.0
+        g_tag = tag
+        if is_mir and g_tag:
+            if g_tag.endswith("_L"):
+                g_tag = g_tag[:-2] + "_R"
+            elif g_tag.endswith("_R"):
+                g_tag = g_tag[:-2] + "_L"
+        g_branch_faces = set()
 
-    # Compute initial branch local frame from sel_faces
-    avg_n = Vector((0.0, 0.0, 0.0))
-    for f in sel_faces:
-        avg_n += f.normal * f.calc_area()
-    if avg_n.length < 1e-10:
-        avg_n = Vector((0.0, 1.0, 0.0))
-    else:
-        avg_n.normalize()
+        # Optional inset on the root face(s) to create clean webbing/collar ring
+        if inset_frac > 1e-4:
+            edge_lens = [e.calc_length() for f in sel_faces for e in f.edges]
+            avg_e = sum(edge_lens) / max(len(edge_lens), 1)
+            thick = max(1e-5, min(0.45, inset_frac) * avg_e * 0.5)
+            res_in = bmesh.ops.inset_region(
+                bm,
+                faces=sel_faces,
+                thickness=thick,
+                depth=0.0,
+                use_boundary=True,
+                use_even_offset=True,
+                use_relative_offset=False,
+                use_outset=False,
+            )
+            for rf in res_in.get("faces", []):
+                for t in orig_tags_by_face.get(sel_faces[0], ()):
+                    orig_tags_by_face.setdefault(rf, set()).add(t)
 
-    # Build right-handed orthonormal frame: dir_y = branch growth axis, dir_z = up/dorsal, dir_x = lateral
-    dir_y = avg_n.copy()
-    ref_z = Vector((0.0, 0.0, 1.0))
-    if abs(dir_y.dot(ref_z)) > 0.92:
-        ref_z = Vector((0.0, 1.0, 0.0))
-    dir_z = (ref_z - ref_z.dot(dir_y) * dir_y).normalized()
-    dir_x = dir_y.cross(dir_z).normalized()
-    dir_z = dir_x.cross(dir_y).normalized()
-
-    prev_x, prev_y, prev_z = dir_x.copy(), dir_y.copy(), dir_z.copy()
-
-    # Optional initial root orientation (yaw around Z, pitch around X, roll around Y)
-    yaw0 = math.radians(float(params.get("yaw_deg", 0.0)))
-    pitch0 = math.radians(float(params.get("pitch_deg", 0.0)))
-    roll0 = math.radians(float(params.get("roll_deg", 0.0)))
-    if abs(yaw0) > 1e-6:
-        q = mathutils.Quaternion(dir_z, yaw0)
-        dir_y = (q @ dir_y).normalized()
-        dir_x = (q @ dir_x).normalized()
-    if abs(pitch0) > 1e-6:
-        q = mathutils.Quaternion(dir_x, pitch0)
-        dir_y = (q @ dir_y).normalized()
-        dir_z = (q @ dir_z).normalized()
-    if abs(roll0) > 1e-6:
-        q = mathutils.Quaternion(dir_y, roll0)
-        dir_x = (q @ dir_x).normalized()
-        dir_z = (q @ dir_z).normalized()
-
-    cur_cap = list(sel_faces)
-    # Remove root cap from old tags if a new branch tag is given (it becomes the tip of the branch)
-    if tag:
-        for f in cur_cap:
-            orig_tags_by_face.pop(f, None)
-            branch_faces.add(f)
-
-    for seg in segments:
-        seg_len = float(seg.get("length_mm", 20.0)) / 1000.0
-        scale = seg.get("scale", 1.0)
-        if isinstance(scale, (list, tuple)):
-            sx_s, sz_s = float(scale[0]), float(scale[1])
+        # Compute initial branch local frame from sel_faces
+        avg_n = Vector((0.0, 0.0, 0.0))
+        for f in sel_faces:
+            avg_n += f.normal * f.calc_area()
+        if avg_n.length < 1e-10:
+            avg_n = Vector((0.0, 1.0, 0.0))
         else:
-            sx_s = sz_s = float(scale)
+            avg_n.normalize()
 
-        syaw = math.radians(float(seg.get("yaw_deg", 0.0)))
-        spitch = math.radians(float(seg.get("pitch_deg", 0.0)))
-        sroll = math.radians(float(seg.get("roll_deg", 0.0)))
-        if abs(syaw) > 1e-6:
-            q = mathutils.Quaternion(dir_z, syaw)
-            dir_y = (q @ dir_y).normalized()
-            dir_x = (q @ dir_x).normalized()
-        if abs(spitch) > 1e-6:
-            q = mathutils.Quaternion(dir_x, spitch)
-            dir_y = (q @ dir_y).normalized()
-            dir_z = (q @ dir_z).normalized()
-        if abs(sroll) > 1e-6:
-            q = mathutils.Quaternion(dir_y, sroll)
-            dir_x = (q @ dir_x).normalized()
-            dir_z = (q @ dir_z).normalized()
-
-        # Extrude current cap faces cleanly (track before_faces so all new side quads are captured)
-        before_faces = set(bm.faces[:])
-        ext = bmesh.ops.extrude_face_region(bm, geom=cur_cap)
-        geom_new = ext["geom"]
-        new_verts = [g for g in geom_new if isinstance(g, bmesh.types.BMVert)]
-        ext_faces = [g for g in geom_new if isinstance(g, bmesh.types.BMFace)]
-        created_faces = [f for f in bm.faces if f not in before_faces]
-
-        nv_set = set(new_verts)
-        next_cap = [f for f in ext_faces if all(v in nv_set for v in f.verts)]
-        next_cap_set = set(next_cap)
-        side_faces = [f for f in created_faces if f not in next_cap_set]
-
-        old_to_del = [f for f in cur_cap if f.is_valid and f not in next_cap_set]
-        if old_to_del:
-            bmesh.ops.delete(bm, geom=old_to_del, context='FACES_ONLY')
-            # Multi-face caps (e.g. 2x2 or 4x2) leave interior edges/verts with 0 linked faces
-            loose_e = [e for e in bm.edges if e.is_valid and not e.link_faces]
-            if loose_e:
-                bmesh.ops.delete(bm, geom=loose_e, context='EDGES_FACES')
-            loose_v = [v for v in bm.verts if v.is_valid and not v.link_faces]
-            if loose_v:
-                bmesh.ops.delete(bm, geom=loose_v, context='VERTS')
-
-        # Decompose cap ring in previous frame and re-express rigidly in rotated+scaled new frame
-        cap_center = sum((v.co for v in new_verts), Vector((0.0, 0.0, 0.0))) / max(len(new_verts), 1)
-        shift_x = float(seg.get("shift_x_mm", 0.0)) / 1000.0
-        shift_z = float(seg.get("shift_z_mm", 0.0)) / 1000.0
-        target_center = cap_center + dir_y * seg_len + dir_x * shift_x + dir_z * shift_z
-
-        for v in new_verts:
-            rel = v.co - cap_center
-            rx = rel.dot(prev_x) * sx_s
-            ry = rel.dot(prev_y)
-            rz = rel.dot(prev_z) * sz_s
-            v.co = target_center + dir_x * rx + dir_y * ry + dir_z * rz
+        dir_y = avg_n.copy()
+        ref_z = Vector((0.0, 0.0, 1.0))
+        if abs(dir_y.dot(ref_z)) > 0.92:
+            ref_z = Vector((0.0, 1.0, 0.0))
+        dir_z = (ref_z - ref_z.dot(dir_y) * dir_y).normalized()
+        dir_x = dir_y.cross(dir_z).normalized()
+        dir_z = dir_x.cross(dir_y).normalized()
 
         prev_x, prev_y, prev_z = dir_x.copy(), dir_y.copy(), dir_z.copy()
-        if tag:
-            for f in side_faces:
-                branch_faces.add(f)
-        cur_cap = next_cap
 
-    if tag:
-        for f in cur_cap:
-            if f.is_valid:
-                branch_faces.add(f)
+        yaw0 = math.radians(float(params.get("yaw_deg", 0.0))) * sign_m
+        pitch0 = math.radians(float(params.get("pitch_deg", 0.0)))
+        roll0 = math.radians(float(params.get("roll_deg", 0.0))) * sign_m
+        if abs(yaw0) > 1e-6:
+            q = mathutils.Quaternion(dir_z, yaw0)
+            dir_y = (q @ dir_y).normalized()
+            dir_x = (q @ dir_x).normalized()
+        if abs(pitch0) > 1e-6:
+            q = mathutils.Quaternion(dir_x, pitch0)
+            dir_y = (q @ dir_y).normalized()
+            dir_z = (q @ dir_z).normalized()
+        if abs(roll0) > 1e-6:
+            q = mathutils.Quaternion(dir_y, roll0)
+            dir_x = (q @ dir_x).normalized()
+            dir_z = (q @ dir_z).normalized()
+
+        cur_cap = list(sel_faces)
+        if g_tag:
+            for f in cur_cap:
+                orig_tags_by_face.pop(f, None)
+                g_branch_faces.add(f)
+
+        for seg in segments:
+            seg_len = float(seg.get("length_mm", 20.0)) / 1000.0
+            scale = seg.get("scale", 1.0)
+            if isinstance(scale, (list, tuple)):
+                sx_s, sz_s = float(scale[0]), float(scale[1])
+            else:
+                sx_s = sz_s = float(scale)
+
+            syaw = math.radians(float(seg.get("yaw_deg", 0.0))) * sign_m
+            spitch = math.radians(float(seg.get("pitch_deg", 0.0)))
+            sroll = math.radians(float(seg.get("roll_deg", 0.0))) * sign_m
+            if abs(syaw) > 1e-6:
+                q = mathutils.Quaternion(dir_z, syaw)
+                dir_y = (q @ dir_y).normalized()
+                dir_x = (q @ dir_x).normalized()
+            if abs(spitch) > 1e-6:
+                q = mathutils.Quaternion(dir_x, spitch)
+                dir_y = (q @ dir_y).normalized()
+                dir_z = (q @ dir_z).normalized()
+            if abs(sroll) > 1e-6:
+                q = mathutils.Quaternion(dir_y, sroll)
+                dir_x = (q @ dir_x).normalized()
+                dir_z = (q @ dir_z).normalized()
+
+            before_faces = set(bm.faces[:])
+            ext = bmesh.ops.extrude_face_region(bm, geom=cur_cap)
+            geom_new = ext["geom"]
+            new_verts = [g for g in geom_new if isinstance(g, bmesh.types.BMVert)]
+            ext_faces = [g for g in geom_new if isinstance(g, bmesh.types.BMFace)]
+            created_faces = [f for f in bm.faces if f not in before_faces]
+
+            nv_set = set(new_verts)
+            next_cap = [f for f in ext_faces if all(v in nv_set for v in f.verts)]
+            next_cap_set = set(next_cap)
+            side_faces = [f for f in created_faces if f not in next_cap_set]
+
+            old_to_del = [f for f in cur_cap if f.is_valid and f not in next_cap_set]
+            if old_to_del:
+                bmesh.ops.delete(bm, geom=old_to_del, context='FACES_ONLY')
+                loose_e = [e for e in bm.edges if e.is_valid and not e.link_faces]
+                if loose_e:
+                    bmesh.ops.delete(bm, geom=loose_e, context='EDGES_FACES')
+                loose_v = [v for v in bm.verts if v.is_valid and not v.link_faces]
+                if loose_v:
+                    bmesh.ops.delete(bm, geom=loose_v, context='VERTS')
+
+            cap_center = sum((v.co for v in new_verts), Vector((0.0, 0.0, 0.0))) / max(len(new_verts), 1)
+            shift_x = float(seg.get("shift_x_mm", 0.0)) * sign_m / 1000.0
+            shift_z = float(seg.get("shift_z_mm", 0.0)) / 1000.0
+            target_center = cap_center + dir_y * seg_len + dir_x * shift_x + dir_z * shift_z
+
+            # Compute ring coordinates in local (rx, ry, rz)
+            seg_round = float(seg.get("roundness", roundness))
+            loc_coords = []
+            for v in new_verts:
+                rel = v.co - cap_center
+                loc_coords.append([rel.dot(prev_x) * sx_s, rel.dot(prev_y), rel.dot(prev_z) * sz_s])
+
+            # Optional ovalization of boundary ring vertices (eliminates blocky square-brick extrusions!)
+            if seg_round > 1e-4 and len(new_verts) >= 4:
+                # Identify outer ring vertices (those belonging to side_faces)
+                side_vset = {v for sf in side_faces if sf.is_valid for v in sf.verts} & nv_set
+                ring_idx = [i for i, v in enumerate(new_verts) if v in side_vset]
+                if len(ring_idx) >= 4:
+                    rxs = [abs(loc_coords[i][0]) for i in ring_idx]
+                    rzs = [abs(loc_coords[i][2]) for i in ring_idx]
+                    ax_r = max(max(rxs), 1e-6)
+                    az_r = max(max(rzs), 1e-6)
+                    # Preserve mean radius so rounding doesn't inflate/deflate area
+                    mean_norm = sum(math.hypot(loc_coords[i][0] / ax_r, loc_coords[i][2] / az_r) for i in ring_idx) / len(ring_idx)
+                    for i in ring_idx:
+                        rx, ry, rz = loc_coords[i]
+                        nr = math.hypot(rx / ax_r, rz / az_r)
+                        if nr > 1e-6:
+                            fac = mean_norm / nr
+                            loc_coords[i][0] = rx * (1.0 + seg_round * (fac - 1.0))
+                            loc_coords[i][2] = rz * (1.0 + seg_round * (fac - 1.0))
+
+            for v, (rx, ry, rz) in zip(new_verts, loc_coords):
+                v.co = target_center + dir_x * rx + dir_y * ry + dir_z * rz
+
+            prev_x, prev_y, prev_z = dir_x.copy(), dir_y.copy(), dir_z.copy()
+            if g_tag:
+                for f in side_faces:
+                    g_branch_faces.add(f)
+            cur_cap = next_cap
+
+        if open_tip:
+            to_del_tip = [f for f in cur_cap if f.is_valid]
+            if to_del_tip:
+                bmesh.ops.delete(bm, geom=to_del_tip, context='FACES_ONLY')
+                loose_e = [e for e in bm.edges if e.is_valid and not e.link_faces]
+                if loose_e:
+                    bmesh.ops.delete(bm, geom=loose_e, context='EDGES_FACES')
+                loose_v = [v for v in bm.verts if v.is_valid and not v.link_faces]
+                if loose_v:
+                    bmesh.ops.delete(bm, geom=loose_v, context='VERTS')
+        else:
+            if g_tag:
+                for f in cur_cap:
+                    if f.is_valid:
+                        g_branch_faces.add(f)
+            all_tip_caps.extend(cur_cap)
+
+        if g_tag:
+            branch_faces_by_tag.setdefault(g_tag, set()).update(g_branch_faces)
 
     bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     bm.verts.ensure_lookup_table()
@@ -1256,11 +1313,13 @@ def lod_branch(params):
     for fi, f in enumerate(bm.faces):
         for t in orig_tags_by_face.get(f, ()):
             new_tags_l0.setdefault(t, []).append(fi)
-        if tag and f in branch_faces:
-            new_tags_l0.setdefault(tag, []).append(fi)
+    for tname, fset in branch_faces_by_tag.items():
+        for f in fset:
+            if f.is_valid:
+                new_tags_l0.setdefault(tname, []).append(f.index)
     # Deduplicate & sort
     new_tags_l0 = {k: sorted(set(v)) for k, v in new_tags_l0.items() if v}
-    tip_fids = [f.index for f in cur_cap if f.is_valid]
+    tip_fids = [f.index for f in all_tip_caps if f.is_valid]
     bm.free()
 
     data["v0"] = new_v0
@@ -1899,9 +1958,11 @@ def lod_edit(params):
             return 0.65 if max_depth >= 2 else 1.0
         return 1.0
 
-    # Convert window verts to local mm
-    local_mm = {vi: _to_local_mm(V_cur[vi:vi + 1], frame)[0] for vi in win_verts}
-    local_nrm = {vi: _vec_to_local(N_cur[vi:vi + 1], frame)[0] for vi in win_verts}
+    # Convert window verts to local mm (vectorized — fast even on 50k-vert windows)
+    pts_win_mm = _to_local_mm(V_cur[win_verts], frame)
+    nrm_win_l = _vec_to_local(N_cur[win_verts], frame)
+    local_mm = {vi: pts_win_mm[k] for k, vi in enumerate(win_verts)}
+    local_nrm = {vi: nrm_win_l[k] for k, vi in enumerate(win_verts)}
     edited_vids = set()
 
     # 1. Region-wide transform (scale -> rotate -> translate in local frame)
@@ -2117,10 +2178,110 @@ def lod_edit(params):
                 local_mm[vi] = p_new
                 edited_vids.add(vi)
 
+    # 6b. Geodesic / Euclidean proportional Grab / Soft-Select Sculpt (`grab`)
+    grab_spec = params.get("grab")
+    if grab_spec is not None:
+        grab_list = [grab_spec] if isinstance(grab_spec, dict) else (grab_spec if isinstance(grab_spec, list) else None)
+        if grab_list is None:
+            return {"error": "`grab` must be a dict or list of dicts"}
+
+        for gs in grab_list:
+            anchor = gs.get("anchor")
+            radius_mm = max(0.5, float(gs.get("radius_mm", 25.0)))
+            metric = str(gs.get("metric", "geodesic")).lower().strip()
+            fall_kind = str(gs.get("falloff", "smooth")).lower().strip()
+            space = str(gs.get("space", "local")).lower().strip()
+            delta_v = gs.get("delta_mm")
+            push_v = float(gs.get("push_mm", 0.0))
+            sc_v = gs.get("scale")
+
+            # Resolve anchor -> seed vertex IDs + anchor position in local mm
+            if isinstance(anchor, (int, float)) or (isinstance(anchor, str) and anchor.lstrip("vV").isdigit()):
+                aid = int(str(anchor).lstrip("vV"))
+                if aid not in win_vset:
+                    return {"error": f"grab anchor v{aid} is not in open window {win['id']}"}
+                seed_vids = [aid]
+                anchor_local_mm = local_mm[aid].copy()
+            elif isinstance(anchor, (list, tuple)) and len(anchor) == 3:
+                pt = np.array([float(c) for c in anchor], dtype=np.float64)
+                if space == "object":
+                    anchor_local_mm = _to_local_mm(np.array([pt / 1000.0]), frame)[0]
+                else:
+                    anchor_local_mm = pt
+                # Find nearest vertex inside window as geodesic seed
+                best_vi = min(win_verts, key=lambda vi: float(np.linalg.norm(local_mm[vi] - anchor_local_mm)))
+                seed_vids = [best_vi]
+            else:
+                return {"error": "grab requires `anchor` (vertex ID or [x,y,z] mm)"}
+
+            if delta_v is not None:
+                d_arr = np.array([float(x) for x in delta_v], dtype=np.float64)
+                if space == "object":
+                    d_arr = _vec_to_local(np.array([d_arr]), frame)[0]
+            else:
+                d_arr = np.zeros(3, dtype=np.float64)
+
+            if sc_v is not None:
+                sc_arr = np.array([float(sc_v)] * 3) if isinstance(sc_v, (int, float)) else np.array([float(x) for x in sc_v])
+            else:
+                sc_arr = None
+
+            facing_raw = gs.get("facing")
+            if facing_raw is not None:
+                f_dir = np.array([float(x) for x in facing_raw], dtype=np.float64)
+                if space == "object":
+                    f_dir = _vec_to_local(np.array([f_dir]), frame)[0]
+                f_dir /= max(float(np.linalg.norm(f_dir)), 1e-12)
+                f_min = float(gs.get("facing_min", 0.1))
+            else:
+                f_dir = None
+                f_min = -1.0
+
+            if metric == "geodesic":
+                win_face_list = [topo["faces"][fi] for fi in win["faces"]]
+                dist_map_m = lod_topo.geodesic_distances_from(V_cur, win_face_list, win_verts, seed_vids, radius_mm / 1000.0)
+                cand_dists = {vi: dm * 1000.0 for vi, dm in dist_map_m.items()}
+            else:
+                cand_dists = {}
+                for vi in win_verts:
+                    d_mm = float(np.linalg.norm(local_mm[vi] - anchor_local_mm))
+                    if d_mm < radius_mm:
+                        cand_dists[vi] = d_mm
+
+            for vi, d_mm in cand_dists.items():
+                if pin_border and vi in border_set:
+                    continue
+                if f_dir is not None and float(np.dot(local_nrm[vi], f_dir)) < f_min:
+                    continue
+                u = min(1.0, max(0.0, d_mm / radius_mm))
+                if fall_kind == "gaussian":
+                    w = math.exp(-4.5 * u * u) * (1.0 - u * u)
+                elif fall_kind == "sharp":
+                    w = (1.0 - u) ** 2
+                elif fall_kind == "dome":
+                    w = math.sqrt(max(0.0, 1.0 - u * u))
+                elif fall_kind == "linear":
+                    w = 1.0 - u
+                else:  # smooth (cubic Hermite)
+                    w = 1.0 - 3.0 * u * u + 2.0 * u * u * u
+                if w <= 1e-6:
+                    continue
+                p_cur = local_mm[vi]
+                p_new = p_cur + w * d_arr
+                if abs(push_v) > 1e-6:
+                    p_new = p_new + local_nrm[vi] * (push_v * w)
+                if sc_arr is not None:
+                    p_scaled = anchor_local_mm + (p_new - anchor_local_mm) * sc_arr
+                    p_new = p_new + w * (p_scaled - p_new)
+                local_mm[vi] = p_new
+                edited_vids.add(vi)
+
     # 7. Optional Laplacian smooth passes inside window (always pins border if present)
     smooth_iters = max(0, int(params.get("smooth_iters", 0)))
     smooth_factor = float(params.get("smooth_factor", 0.5))
-    if smooth_iters > 0:
+    relax_iters = max(0, int(params.get("relax_iters", 0)))
+    relax_factor = float(params.get("relax_factor", 0.5))
+    if smooth_iters > 0 or relax_iters > 0:
         adj = {vi: set() for vi in win_verts}
         for fi in win["faces"]:
             f = topo["faces"][fi]
@@ -2140,6 +2301,23 @@ def lod_edit(params):
                     continue
                 avg = sum((local_mm[nb] for nb in nbs), np.zeros(3)) / len(nbs)
                 nxt[vi] = local_mm[vi] + smooth_factor * (avg - local_mm[vi])
+            for vi, p in nxt.items():
+                local_mm[vi] = p
+                edited_vids.add(vi)
+        # Volume-preserving tangential relaxation (fixes stretched quads without shrinking form!)
+        for _ in range(relax_iters):
+            nxt = {}
+            for vi in win_verts:
+                if pin_border and vi in border_set:
+                    continue
+                nbs = adj.get(vi)
+                if not nbs:
+                    continue
+                avg = sum((local_mm[nb] for nb in nbs), np.zeros(3)) / len(nbs)
+                disp = avg - local_mm[vi]
+                n = local_nrm[vi]
+                tan_disp = disp - float(np.dot(disp, n)) * n
+                nxt[vi] = local_mm[vi] + relax_factor * tan_disp
             for vi, p in nxt.items():
                 local_mm[vi] = p
                 edited_vids.add(vi)
@@ -2199,20 +2377,32 @@ def lod_edit(params):
     for vi in edited_vids:
         V_cur[vi] = _from_local_mm(np.array([local_mm[vi]]), frame)[0]
 
-    # Optional object-space mirror across X=0
+    # Optional object-space mirror across X=0 (fast exact KDTree mirror map + crease mirroring!)
     if bool(params.get("mirror_x", False)):
-        # Find nearest mirror twin across X=0 in V_before
+        mmap = lod_topo.build_mirror_map(V_before)
         for vi in list(edited_vids):
-            p_old = V_before[vi]
-            if abs(p_old[0]) < 1e-4:
+            twin = mmap.get(vi)
+            if twin is None:
                 continue
-            mir_old = np.array([-p_old[0], p_old[1], p_old[2]])
-            dists = np.linalg.norm(V_before - mir_old, axis=1)
-            twin = int(np.argmin(dists))
-            if twin != vi and dists[twin] < 0.005:
-                p_new = V_cur[vi]
+            p_new = V_cur[vi]
+            if twin == vi:
+                # Centerline vertex: keep on X=0 plane
+                V_cur[vi, 0] = 0.0
+            else:
                 V_cur[twin] = np.array([-p_new[0], p_new[1], p_new[2]])
                 edited_vids.add(twin)
+        # Also mirror any creases set in this call
+        if creased_count > 0:
+            edge_to_idx = topo.get("edge_to_idx") or {}
+            lvl_creases = data.setdefault("creases", {}).setdefault(str(lvl), {})
+            for ks, sval in list(lvl_creases.items()):
+                a, b = _parse_edge_key(ks)
+                if a in win_vset and b in win_vset:
+                    ma, mb = mmap.get(a), mmap.get(b)
+                    if ma is not None and mb is not None and ma != mb:
+                        ek = (ma, mb) if ma < mb else (mb, ma)
+                        if ek in edge_to_idx:
+                            lvl_creases[f"{ek[0]},{ek[1]}"] = sval
 
     # Commit back into LOD representation (L0 v0 directly, or L>=1 tangent-frame deltas!)
     max_move_mm = 0.0
@@ -2351,10 +2541,39 @@ def get_window_render_spec(window_id=None):
     }, None
 
 
+def lod_loft(params):
+    return lod_topo.lod_loft(params, _sync_blender_mesh)
+
+
+def lod_inset(params):
+    return lod_topo.lod_inset(params, _resolve_obj, _load_lod, _sync_blender_mesh, _parse_int_list)
+
+
+def lod_loop_cut(params):
+    return lod_topo.lod_loop_cut(params, _resolve_obj, _load_lod, _sync_blender_mesh)
+
+
+def lod_delete_faces(params):
+    return lod_topo.lod_delete_faces(params, _resolve_obj, _load_lod, _sync_blender_mesh, _parse_int_list)
+
+
+def lod_bridge(params):
+    return lod_topo.lod_bridge(params, _resolve_obj, _load_lod, _sync_blender_mesh, _parse_int_list)
+
+
+def lod_profile(params):
+    return lod_topo.lod_profile(params, _resolve_obj, _load_lod, _evaluate_pyramid)
+
+
 TOOLS = {
     "lod_init": lod_init,
     "lod_create_box": lod_create_box,
+    "lod_loft": lod_loft,
     "lod_branch": lod_branch,
+    "lod_inset": lod_inset,
+    "lod_loop_cut": lod_loop_cut,
+    "lod_delete_faces": lod_delete_faces,
+    "lod_bridge": lod_bridge,
     "lod_from_skeleton": lod_from_skeleton,
     "lod_tag": lod_tag,
     "lod_set_level": lod_set_level,
@@ -2363,6 +2582,7 @@ TOOLS = {
     "lod_up": lod_up,
     "lod_read": lod_read,
     "lod_edit": lod_edit,
+    "lod_profile": lod_profile,
     "lod_status": lod_status,
     "lod_reset": lod_reset,
 }

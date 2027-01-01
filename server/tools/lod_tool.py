@@ -10,8 +10,9 @@ from server._core import call_blender, mcp
 from ._common import pretty, tag, unknown
 
 _OPS = [
-    "init", "create_box", "branch", "from_skeleton", "tag", "set_level",
-    "open", "zoom", "up", "read", "edit", "view", "status", "reset",
+    "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+    "from_skeleton", "tag", "set_level",
+    "open", "zoom", "up", "read", "edit", "profile", "view", "status", "reset",
 ]
 
 
@@ -78,8 +79,9 @@ def _fmt_window(d: dict) -> str:
 @mcp.tool(name="lod")
 def lod_tool(
     op: Literal[
-        "init", "create_box", "branch", "from_skeleton", "tag", "set_level",
-        "open", "zoom", "up", "read", "edit", "view", "status", "reset",
+        "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
+        "from_skeleton", "tag", "set_level",
+        "open", "zoom", "up", "read", "edit", "profile", "view", "status", "reset",
     ] = "status",
     target: tag(str, "Target mesh object name (empty = active).") = "",
     name: tag(str, "[create_box/from_skeleton/tag] new object name or region tag name.") = "",
@@ -103,6 +105,24 @@ def lod_tool(
     yaw_deg: tag(float, "[branch] initial root yaw rotation (deg).") = 0.0,
     pitch_deg: tag(float, "[branch] initial root pitch rotation (deg).") = 0.0,
     roll_deg: tag(float, "[branch] initial root roll rotation (deg).") = 0.0,
+    roundness: tag(float, "[branch] 0..1 ovalize extruded rings (eliminates boxy limbs/fingers).") = 0.0,
+    open_tip: tag(bool, "[branch] leave final extruded cap open (for bridging).") = False,
+    sections: tag(str, "[loft] JSON list of cross-section stations {center_mm, rx_mm, ry_front_mm, ry_back_mm, shape, bumps, tag}.") = "",
+    sides: tag(int, "[loft] even circumferential quad count around loft rings (default 16).") = 16,
+    cap_start: tag(str, "[loft] start cap: quad | open.") = "quad",
+    cap_end: tag(str, "[loft] end cap: quad | open.") = "quad",
+    thickness_frac: tag(float, "[inset] fractional inset thickness (0.02..0.48).") = 0.22,
+    depth_mm: tag(float, "[inset] inset depth offset in mm (<0 recess, >0 protrude).") = 0.0,
+    rim_tag: tag(str, "[inset] optional semantic tag for created concentric rim quads.") = "",
+    edge: tag(str, "[loop_cut] JSON [v1, v2] L0 edge across which to insert quad loop cut(s).") = "",
+    cuts: tag(int, "[loop_cut] number of parallel loop cuts (default 1).") = 1,
+    other_target: tag(str, "[bridge] optional second LOD object to join into target and bridge.") = "",
+    loop_a: tag(str, "[bridge] optional comma-list vertex IDs of first boundary loop.") = "",
+    loop_b: tag(str, "[bridge] optional comma-list vertex IDs of second boundary loop.") = "",
+    bridge_segments: tag(int, "[bridge] bridge segment spans (default 1).") = 1,
+    axis: tag(str, "[profile] slice axis X | Y | Z (default Z).") = "Z",
+    heights_mm: tag(str, "[profile] optional JSON list of slice positions in mm.") = "",
+    head_h_mm: tag(float, "[profile] head height in mm for head-unit proportion ratios.") = 240.0,
     nodes: tag(str, "[from_skeleton] JSON list of {id, pos_mm:[x,y,z], parent, rx_mm, rz_mm, tag}.") = "",
     branch_smoothing: tag(float, "[from_skeleton] Skin modifier branch smoothing (0..1).") = 0.35,
     # window selection
@@ -121,9 +141,11 @@ def lod_tool(
     rotate_deg: tag(str, "[edit] JSON [rx,ry,rz] deg region rotation about local origin.") = "",
     flatten: tag(str, "[edit] JSON bool/float/{verts,normal,offset_mm,center_mm,strength,side,facing} planar flatten.") = "",
     crease_line: tag(str, "[edit] JSON dict or list of {points,radius_mm,depth_mm,pinch,normal,facing,profile} crease/ridge carve.") = "",
+    grab: tag(str, "[edit] JSON dict or list of {anchor, delta_mm, push_mm, scale, radius_mm, metric:'geodesic'|'euclidean', falloff} soft sculpt.") = "",
     creases: tag(str, "[edit] JSON {'a,b': sharpness} or [[a,b,sharpness],...] semi-sharp Catmull-Clark edge creases.") = "",
     crease_border: tag(float, "[edit] set semi-sharp edge crease weight along the window's border loop.") = None,
     smooth_iters: tag(int, "[edit] Laplacian relax passes inside the window.") = 0,
+    relax_iters: tag(int, "[edit] volume-preserving tangential quad relax passes inside the window.") = 0,
     pin_border: tag(bool, "[edit] keep border ring fixed during region ops/smoothing (default True).") = True,
     falloff: tag(str, "[edit] smooth (default) | none for region ops near border.") = "smooth",
     mirror_x: tag(bool, "[edit] mirror edits across object X=0.") = False,
@@ -173,6 +195,24 @@ def lod_tool(
             f"  L0 sides: {sides}"
         )
 
+    if o == "loft":
+        p = {
+            "name": name or target or "LODLoft",
+            "sections": _maybe_json(sections),
+            "sides": sides,
+            "levels": levels,
+            "cap_start": cap_start,
+            "cap_end": cap_end,
+        }
+        if display_level is not None:
+            p["display_level"] = display_level
+        if tag_name:
+            p["tag"] = tag_name
+        d = call_blender("lod_loft", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod loft {d['object']} ({d['sections']} rings × {d['sides']} sides): {_fmt_levels(d['levels'])} tags={d.get('tags')}"
+
     if o == "branch":
         p = {
             "target": target,
@@ -184,6 +224,9 @@ def lod_tool(
             "yaw_deg": yaw_deg,
             "pitch_deg": pitch_deg,
             "roll_deg": roll_deg,
+            "roundness": roundness,
+            "open_tip": open_tip,
+            "mirror_x": mirror_x,
         }
         if tag_name or name:
             p["tag"] = tag_name or name
@@ -196,6 +239,66 @@ def lod_tool(
             f"✓ lod branch {d['object']} tag={d.get('tag')} "
             f"(+{d.get('branch_faces_l0')} L0f, tip={d.get('tip_faces_l0')}): {_fmt_levels(d['levels'])}"
         )
+
+    if o == "inset":
+        p = {
+            "target": target, "faces": faces, "region": region,
+            "thickness_frac": thickness_frac, "depth_mm": depth_mm,
+            "mirror_x": mirror_x, "tag": tag_name or name, "rim_tag": rim_tag,
+        }
+        d = call_blender("lod_inset", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod inset {d['object']}: inner={d['inner_faces_l0']} rim={len(d['rim_faces_l0'])}f {_fmt_levels(d['levels'])}"
+
+    if o == "loop_cut":
+        p = {"target": target, "edge": _maybe_json(edge), "cuts": cuts, "mirror_x": mirror_x}
+        d = call_blender("lod_loop_cut", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod loop_cut {d['object']}: cut {d['ring_edges_cut']} ring edges × {d['cuts']} {_fmt_levels(d['levels'])}"
+
+    if o == "delete_faces":
+        p = {"target": target, "faces": faces, "region": region, "mirror_x": mirror_x}
+        d = call_blender("lod_delete_faces", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod delete_faces {d['object']}: -{d['deleted_faces_l0']}f, loops={d['boundary_loops']}"
+
+    if o == "bridge":
+        p = {
+            "target": target, "other_target": other_target,
+            "loop_a": loop_a, "loop_b": loop_b,
+            "segments": bridge_segments, "tag": tag_name or name or "bridge",
+        }
+        d = call_blender("lod_bridge", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        return f"✓ lod bridge {d['object']}: loops={d['bridged_loop_counts']} +{d['created_faces_l0']}f {_fmt_levels(d['levels'])}"
+
+    if o == "profile":
+        p = {"target": target, "axis": axis, "steps": steps, "head_h_mm": head_h_mm}
+        if level is not None:
+            p["level"] = level
+        if heights_mm:
+            p["heights_mm"] = _maybe_json(heights_mm)
+        d = call_blender("lod_profile", p)
+        if not d.get("success"):
+            return d.get("error", pretty(d))
+        lines = [
+            f"lod profile {d['object']} @ L{d['level']} ({d['axis']}): "
+            f"span={d['bounds_mm']['span']}mm ({d.get('total_heads')}H)"
+        ]
+        for s in d["slices"]:
+            if s.get("empty"):
+                continue
+            sh = f" [2 shells: L={s['shells']['left_w_mm']}×{s['shells']['left_d_mm']}]" if s.get("shells") else ""
+            sq = f" sq={s['corner_ratio']}" if s.get("corner_ratio") is not None else ""
+            lines.append(
+                f"  Z={s['pos_mm']:6.1f} ({s.get('heads',0):4.2f}H) | W={s['width_mm']:5.1f} D={s['depth_mm']:5.1f} "
+                f"Y[{s['y_front_mm']:+5.1f}..{s['y_back_mm']:+5.1f} ctr={s['y_center_mm']:+5.1f}]{sq}{sh}"
+            )
+        return "\n".join(lines)
 
     if o == "from_skeleton":
         p = {
@@ -257,7 +360,10 @@ def lod_tool(
             "falloff": falloff,
             "mirror_x": mirror_x,
             "smooth_iters": smooth_iters,
+            "relax_iters": relax_iters,
         }
+        if grab:
+            p["grab"] = _maybe_json(grab)
         if set_coords:
             p["set"] = _maybe_json(set_coords)
         if delta:
