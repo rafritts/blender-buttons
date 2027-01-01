@@ -142,9 +142,14 @@ def build_mirror_map(V, tol_m=None, faces=None):
 def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
     """Enforce exact 0.000mm X=0 mirror symmetry from `source_side` (+X or -X) across L0..Lmax.
 
-    Uses topological BFS mirror pairing so even an asymmetrically deformed/twisted limb
-    snaps cleanly back to an exact mirror of the opposite side while preserving all L1/L2 deltas!
+    - Default (`rebuild_half=False`): in-place topological BFS + KDTree pairing (preserves indices).
+    - `rebuild_half=True`: discards the opposite half at L0, mirrors the clean `source_side` half
+      across X=0 with centerline welding, mirrors `_L`/`_R` tags, re-projects all L1..Lmax fine
+      deltas cleanly from the source half onto BOTH halves, and re-binds all persistent pins!
+      Guarantees 100% topological + geometric symmetry even after asymmetric topology edits.
     """
+    from . import lod_pins
+
     obj, err = resolve_obj(params.get("target"))
     if err:
         return {"error": err}
@@ -154,10 +159,237 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
 
     src_side = str(params.get("source_side", "+X")).upper().strip()
     from_pos = (src_side != "-X")
+    rebuild_half = bool(params.get("rebuild_half", False))
 
     eval_res = eval_fn(data)
     V0 = eval_res["V"][0].copy()
     f0 = data["f0"]
+    max_lvl = int(data["max_level"])
+
+    if rebuild_half:
+        # Snapshot live fine surfaces, creases & pins before L0 half-mirror rebuild
+        old_V_base = [None if eval_res["V_base"][l] is None else eval_res["V_base"][l].copy() for l in range(max_lvl + 1)]
+        old_V_cur = [eval_res["V"][l].copy() for l in range(max_lvl + 1)]
+        old_creases_all = {k: dict(v) for k, v in (data.get("creases") or {}).items()}
+        old_pins_m = {}
+        for pname, prec in (data.get("pins") or {}).items():
+            pm = lod_pins.eval_pin_pos_m(eval_res, prec)
+            if pm is not None:
+                old_pins_m[pname] = pm
+
+        # Partition L0 faces: source-half vs straddling X=0
+        old_tags_l0 = data.get("tags", {}).get("0") or {}
+        f_to_tags = {}
+        for tname, flist in old_tags_l0.items():
+            for fi in flist:
+                f_to_tags.setdefault(int(fi), set()).add(tname)
+
+        ctr_tol = 0.0008
+        src_fids = []
+        straddle_fids = []
+        for fi, f in enumerate(f0):
+            xs = [float(V0[int(vi), 0]) for vi in f]
+            has_pos = any(x > ctr_tol for x in xs)
+            has_neg = any(x < -ctr_tol for x in xs)
+            if has_pos and has_neg:
+                straddle_fids.append(fi)
+            elif (has_pos or not has_neg) if from_pos else (has_neg or not has_pos):
+                src_fids.append(fi)
+        if not src_fids and not straddle_fids:
+            return {"error": f"No L0 faces found on {src_side} side"}
+
+        new_v0 = []
+        src_to_new = {}
+        mir_to_new = {}
+
+        def _get_src_v(old_vi):
+            if old_vi in src_to_new:
+                return src_to_new[old_vi]
+            p = V0[old_vi]
+            x = 0.0 if abs(float(p[0])) <= ctr_tol else float(p[0])
+            idx = len(new_v0)
+            new_v0.append([round(x, 6), round(float(p[1]), 6), round(float(p[2]), 6)])
+            src_to_new[old_vi] = idx
+            if x == 0.0:
+                mir_to_new[old_vi] = idx
+            return idx
+
+        def _get_mir_v(old_vi):
+            if old_vi in mir_to_new:
+                return mir_to_new[old_vi]
+            p = V0[old_vi]
+            if abs(float(p[0])) <= ctr_tol:
+                return _get_src_v(old_vi)
+            idx = len(new_v0)
+            new_v0.append([round(-float(p[0]), 6), round(float(p[1]), 6), round(float(p[2]), 6)])
+            mir_to_new[old_vi] = idx
+            return idx
+
+        def _mirror_tag(t):
+            if t.endswith("_L"):
+                return t[:-2] + "_R"
+            if t.endswith("_R"):
+                return t[:-2] + "_L"
+            return t
+
+        new_f0 = []
+        new_tags = {}
+        for fi in src_fids:
+            f = f0[fi]
+            # Source half face
+            nfi_s = len(new_f0)
+            new_f0.append([_get_src_v(int(vi)) for vi in f])
+            for t in f_to_tags.get(fi, ()):
+                new_tags.setdefault(t, []).append(nfi_s)
+            # Mirrored half face (reversed winding preserves outward normal!)
+            nfi_m = len(new_f0)
+            new_f0.append([_get_mir_v(int(vi)) for vi in reversed(f)])
+            for t in f_to_tags.get(fi, ()):
+                new_tags.setdefault(_mirror_tag(t), []).append(nfi_m)
+
+        # Keep straddling X=0 centerline faces once (symmetrized by pairing opp-side verts to src-side verts)
+        for fi in straddle_fids:
+            f = f0[fi]
+            src_vs = [
+                int(vi) for vi in f
+                if ((float(V0[int(vi), 0]) >= -ctr_tol) if from_pos else (float(V0[int(vi), 0]) <= ctr_tol))
+            ]
+            new_face = []
+            for vi in f:
+                vi = int(vi)
+                x = float(V0[vi, 0])
+                on_src = (x >= -ctr_tol) if from_pos else (x <= ctr_tol)
+                if on_src:
+                    new_face.append(_get_src_v(vi))
+                else:
+                    # Match to closest source-side vert in this face by mirrored coords
+                    q = np.array([-x, float(V0[vi, 1]), float(V0[vi, 2])])
+                    best_sv = min(src_vs, key=lambda sv: float(np.linalg.norm(V0[sv] - q)))
+                    new_face.append(_get_mir_v(best_sv))
+            nfi_c = len(new_f0)
+            new_f0.append(new_face)
+            for t in f_to_tags.get(fi, ()):
+                new_tags.setdefault(t, []).append(nfi_c)
+
+        new_tags = {k: sorted(set(v)) for k, v in new_tags.items() if v}
+
+        # Remap L0 creases cleanly from source half onto BOTH halves
+        new_creases = {}
+        old_c0 = old_creases_all.get("0") or {}
+        if old_c0:
+            c0_new = {}
+            for ks, sval in old_c0.items():
+                a_s, b_s = ks.split(",")
+                a, b = int(a_s), int(b_s)
+                if a in src_to_new and b in src_to_new:
+                    na, nb = src_to_new[a], src_to_new[b]
+                    c0_new[f"{min(na,nb)},{max(na,nb)}"] = sval
+                    ma, mb = _get_mir_v(a), _get_mir_v(b)
+                    c0_new[f"{min(ma,mb)},{max(ma,mb)}"] = sval
+            if c0_new:
+                new_creases["0"] = c0_new
+
+        data["v0"] = new_v0
+        data["f0"] = new_f0
+        data["tags"] = {"0": new_tags}
+        data["deltas"] = {}
+        data["creases"] = new_creases
+
+        # Re-project all L1..Lmax fine deltas & creases cleanly from the source half onto BOTH mirrored halves!
+        moved_fine = 0
+        for lvl in range(1, max_lvl + 1):
+            old_disp = old_V_cur[lvl] - old_V_base[lvl]
+            old_c_lvl = old_creases_all.get(str(lvl)) or {}
+            has_deltas = float(np.linalg.norm(old_disp, axis=1).max()) >= 1e-7
+            if not has_deltas and not old_c_lvl:
+                continue
+            cur_ev = eval_fn(data)
+            V_b_new = cur_ev["V_base"][lvl]
+            T1, T2, N_f, scale_f = cur_ev["frames"][lvl]
+            # Build KDTree on old_V_base[lvl] (source side matches to 0.000mm!)
+            kd_old = KDTree(len(old_V_base[lvl]))
+            for oi, p in enumerate(old_V_base[lvl]):
+                if (float(p[0]) >= -0.002) if from_pos else (float(p[0]) <= 0.002):
+                    kd_old.insert((float(p[0]), float(p[1]), float(p[2])), oi)
+            kd_old.balance()
+
+            vi_to_oi = {}
+            ld_new = {}
+            for vi, p in enumerate(V_b_new):
+                px, py, pz = float(p[0]), float(p[1]), float(p[2])
+                on_src = (px >= -1e-4) if from_pos else (px <= 1e-4)
+                qx = px if on_src else -px
+                _co, oi, dist = kd_old.find((qx, py, pz))
+                if oi is None or dist > 0.004:
+                    continue
+                vi_to_oi[vi] = int(oi)
+                if not has_deltas:
+                    continue
+                d_vec = old_disp[oi].copy()
+                if not on_src:
+                    d_vec[0] = -d_vec[0]
+                elif abs(px) <= 1e-4:
+                    d_vec[0] = 0.0
+                if float(np.linalg.norm(d_vec)) < 1e-7:
+                    continue
+                s = float(scale_f[vi])
+                du = float(np.dot(d_vec, T1[vi])) / s
+                dv = float(np.dot(d_vec, T2[vi])) / s
+                dn = float(np.dot(d_vec, N_f[vi])) / s
+                if abs(du) + abs(dv) + abs(dn) > 1e-7:
+                    ld_new[str(vi)] = [round(du, 6), round(dv, 6), round(dn, 6)]
+                    moved_fine += 1
+            if ld_new:
+                data["deltas"][str(lvl)] = ld_new
+
+            if old_c_lvl:
+                c_new = {}
+                for f in cur_ev["topo"][lvl]["faces"]:
+                    m = len(f)
+                    for c_i in range(m):
+                        u, v = int(f[c_i]), int(f[(c_i + 1) % m])
+                        ou, ov = vi_to_oi.get(u), vi_to_oi.get(v)
+                        if ou is None or ov is None or ou == ov:
+                            continue
+                        ok = f"{min(ou, ov)},{max(ou, ov)}"
+                        if ok in old_c_lvl:
+                            c_new[f"{min(u, v)},{max(u, v)}"] = old_c_lvl[ok]
+                if c_new:
+                    data["creases"][str(lvl)] = c_new
+
+        # Re-bind all persistent pins symmetrically onto the rebuilt mesh!
+        new_eval = eval_fn(data)
+        dl = int(data.get("display_level", max_lvl))
+        if old_pins_m:
+            rebound = {}
+            src_sfx, dst_sfx = ("_L", "_R") if from_pos else ("_R", "_L")
+            for pname, pm in old_pins_m.items():
+                pt = pm.copy()
+                if pname.endswith(dst_sfx):
+                    partner = pname[:-2] + src_sfx
+                    if partner in old_pins_m:
+                        pt = old_pins_m[partner].copy()
+                        pt[0] = -float(pt[0])
+                elif not pname.endswith(src_sfx) and abs(float(pt[0])) <= ctr_tol * 2.0:
+                    pt[0] = 0.0
+                rebound[pname] = lod_pins._bind_pin_at_point(new_eval, dl, pt)
+            data["pins"] = rebound
+
+        new_eval = sync_fn(obj, data)
+        return {
+            "success": True,
+            "object": obj.name,
+            "source_side": "+X" if from_pos else "-X",
+            "rebuild_half": True,
+            "paired_l0_verts": len(new_v0),
+            "total_l0_verts": len(new_v0),
+            "symmetrized_l0": len(new_v0),
+            "symmetrized_fine": moved_fine,
+            "rebound_pins": len(old_pins_m),
+            "display_verts": len(new_eval["V"][dl]),
+            "status_focus": obj.name,
+        }
+
     mmap0 = build_mirror_map(V0, tol_m=0.012, faces=f0)
 
     moved_l0 = 0

@@ -312,7 +312,7 @@ def lod_tool(
         return f"✓ lod bridge {d['object']}: loops={d['bridged_loop_counts']} +{d['created_faces_l0']}f {_fmt_levels(d['levels'])}"
 
     if o == "symmetrize":
-        d = call_blender("lod_symmetrize", {"target": target, "source_side": name or "+X"})
+        d = call_blender("lod_symmetrize", {"target": target, "source_side": name or "+X", "rebuild_half": bool(mirror_x)})
         if not d.get("success"):
             return d.get("error", pretty(d))
         return f"✓ lod symmetrize {d['object']} ({d['source_side']}): paired {d['paired_l0_verts']}/{d['total_l0_verts']} L0v, synced {d['symmetrized_l0']} L0 + {d['symmetrized_fine']} fine"
