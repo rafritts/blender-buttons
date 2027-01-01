@@ -192,18 +192,26 @@ def lod_symmetrize(params, resolve_obj, load_lod, eval_fn, sync_fn):
             if len(set(int(vi) for vi in f)) != len(f):
                 continue
             xs = [float(V0[int(vi), 0]) for vi in f]
-            n_src = sum(1 for x in xs if (x > ctr_tol if from_pos else x < -ctr_tol))
-            n_opp = sum(1 for x in xs if (x < -ctr_tol if from_pos else x > ctr_tol))
+            src_xs = [abs(x) for x in xs if (x > ctr_tol if from_pos else x < -ctr_tol)]
+            opp_xs = [abs(x) for x in xs if (x < -ctr_tol if from_pos else x > ctr_tol)]
+            n_src = len(src_xs)
+            n_opp = len(opp_xs)
+            n_ctr = len(xs) - n_src - n_opp
+            mean_x = sum(xs) / max(len(xs), 1)
             if n_opp == 0:
                 # Pure source-half or centerline face
                 src_fids.append(fi)
             elif n_src == 0:
                 # Pure opposite-half face -> replaced by mirrored source half
                 continue
-            elif n_src == n_opp:
-                # Balanced centerline-straddling quad (e.g., 2 verts +X, 2 verts -X)
+            elif (
+                n_src == n_opp
+                and n_ctr < 2
+                and min(max(src_xs), max(opp_xs)) >= 0.45 * max(max(src_xs), max(opp_xs))
+            ):
+                # Balanced centerline-straddling quad (symmetric across X=0, no edge lying on X=0)
                 straddle_fids.append(fi)
-            elif n_src > n_opp:
+            elif (mean_x > 0.0 if from_pos else mean_x < 0.0):
                 # Source-half face with 1 vertex slightly poking across X=0 -> keep & clamp on X=0
                 src_fids.append(fi)
             else:
@@ -782,8 +790,13 @@ def lod_loft(params, sync_fn):
     levels = max(0, min(5, int(params.get("levels", 2))))
     display_level = params.get("display_level")
     display_level = levels if display_level is None else max(0, min(levels, int(display_level)))
-    cap_start = str(params.get("cap_start", "quad")).lower().strip()
-    cap_end = str(params.get("cap_end", "quad")).lower().strip()
+    def _want_cap(val):
+        if isinstance(val, bool):
+            return val
+        return str(val).lower().strip() in ("quad", "true", "yes", "1")
+
+    do_cap_start = _want_cap(params.get("cap_start", "quad"))
+    do_cap_end = _want_cap(params.get("cap_end", "quad"))
     up_hint = params.get("up_hint")
     default_tag = (params.get("tag") or "base").strip()
 
@@ -828,11 +841,11 @@ def lod_loft(params, sync_fn):
 
     start_cap_fids = []
     end_cap_fids = []
-    if cap_start == "quad":
+    if do_cap_start:
         start_cap_fids = _add_quad_grid_cap(verts, faces, ring_vids[0], flip=True)
         _add_tag((sections[0].get("cap_tag") or sections[0].get("tag") or default_tag).strip(), start_cap_fids)
         _add_tag("cap_start", start_cap_fids)
-    if cap_end == "quad":
+    if do_cap_end:
         end_cap_fids = _add_quad_grid_cap(verts, faces, ring_vids[-1], flip=False)
         _add_tag((sections[-1].get("cap_tag") or sections[-1].get("tag") or default_tag).strip(), end_cap_fids)
         _add_tag("cap_end", end_cap_fids)
@@ -842,7 +855,7 @@ def lod_loft(params, sync_fn):
     bv = [bm.verts.new(tuple(p)) for p in verts]
     for f in faces:
         bm.faces.new([bv[i] for i in f])
-    if cap_start != "open" and cap_end != "open":
+    if do_cap_start and do_cap_end:
         bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
     bm.verts.index_update()
     bm.faces.index_update()

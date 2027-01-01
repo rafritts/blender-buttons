@@ -587,7 +587,7 @@ r_cf_s = run(
     level="display",
     pin_border=False,
     falloff="none",
-    conform={"target_object": "LoftTorso", "mode": "outside", "min_clearance_mm": 3.0, "max_search_mm": 60.0},
+    conform={"target_object": "LoftTorso", "mode": "outside", "min_clearance_mm": 25.0, "max_search_mm": 80.0},
     mirror_x=True,
 )
 check("active conform pushed GarmentShell & Strand_L/R cleanly outside LoftTorso",
