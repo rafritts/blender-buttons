@@ -546,8 +546,11 @@ def lod_inset(params, resolve_obj, load_lod, sync_fn, parse_int_list):
     inner_face_objs = []
     rim_face_objs = []
 
-    for g_idx, g_fids in enumerate(groups):
-        sel_faces = [bm.faces[fi] for fi in g_fids if bm.faces[fi].is_valid]
+    # Resolve BMFace object references upfront BEFORE bmesh.ops mutates bm.faces lookup table!
+    resolved_groups = [[bm.faces[fi] for fi in g_fids if 0 <= fi < len(bm.faces)] for g_fids in groups]
+
+    for g_idx, raw_sel in enumerate(resolved_groups):
+        sel_faces = [f for f in raw_sel if f.is_valid]
         if not sel_faces:
             continue
         parent_tags = set()
