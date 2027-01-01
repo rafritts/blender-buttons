@@ -697,7 +697,9 @@ def turnaround_sheet(params=None):
                     skipped_wire.append(o.name)
                     continue
                 scl = max(0.01, (abs(o.scale.x) + abs(o.scale.y) + abs(o.scale.z)) / 3.0)
-                ng = _build_quad_wire_nodegroup(clay_mat, wire_mat, base_radius / scl)
+                # Auto-thin wireframe tubes on denser meshes so clay stays clearly legible!
+                density_scale = 1.0 / max(1.0, math.sqrt(max(ecount, 1) / 2200.0))
+                ng = _build_quad_wire_nodegroup(clay_mat, wire_mat, (base_radius * density_scale) / scl)
                 temp_ngs.append(ng)
                 mod = o.modifiers.new(name="_BB_QuadWire", type='NODES')
                 mod.node_group = ng
@@ -1690,8 +1692,20 @@ def lod_focus_sheet(params=None):
         except TypeError:
             return {"error": f"render engine unavailable; available: {_available_engines()}"}
 
+        show_context = bool(params.get("show_context", False))
+        ctx_names_raw = (params.get("context_objects") or "").strip()
+        ctx_names = {s.strip() for s in ctx_names_raw.split(",") if s.strip()} if ctx_names_raw else None
+        annotate = str(params.get("annotate") or "none").lower().strip()
+
         for o, _ in saved_hide_render:
-            o.hide_render = True
+            if o == obj:
+                o.hide_render = True
+            elif ctx_names is not None:
+                o.hide_render = (o.name not in ctx_names)
+            elif show_context and o.type == 'MESH':
+                o.hide_render = False
+            else:
+                o.hide_render = True
 
         scene.render.resolution_x = tile_size
         scene.render.resolution_y = tile_size
@@ -1734,17 +1748,16 @@ def lod_focus_sheet(params=None):
         temp_objs.append(proxy_obj)
 
         if show_wire:
-            w_rad = max(whole_diag * 0.0022, 0.00025)
+            w_rad = max(min(patch_diag * 0.0042, whole_diag * 0.0014), 0.00018)
             ng = _build_overlay_wire_nodegroup(wire_mat, w_rad)
             temp_ngs.append(ng)
             mod = proxy_obj.modifiers.new("_BB_LodWire", 'NODES')
             mod.node_group = ng
 
         # Spawn local RGB axis bars at window local origin (+X red, +Y green, +Z blue)
-        # On wrapped/concave seams where centroid falls inside the volume, lift the visual
-        # gizmo slightly onto the outward (+Z) patch surface so none of the 3 axes are occluded.
-        axis_len = max(patch_diag * 0.45, whole_diag * 0.14)
-        axis_thick = max(patch_diag * 0.018, whole_diag * 0.006, 0.0008)
+        # Scale strictly to patch_diag so zooming into an eyelid on a 1.6m character frames tightly!
+        axis_len = max(patch_diag * 0.42, 0.008)
+        axis_thick = max(patch_diag * 0.015, 0.00045)
         gizmo_orig_w = orig_w.copy()
         if frame.get("kind") == "auto-patch" and patch_pts_w:
             near_projs = [
@@ -1789,18 +1802,93 @@ def lod_focus_sheet(params=None):
             ("CONTEXT", mathutils.Vector((0.50, -0.65, 0.58)).normalized(), mathutils.Vector((0.0, 0.0, 1.0)), whole_ctr, whole_corners + axis_pts, 0.72),
         ]
 
+        from bpy_extras.object_utils import world_to_camera_view
+        from mathutils.bvhtree import BVHTree
+
+        # Build BVH on proxy_obj for exact visibility/occlusion culling of projected ID annotations
+        bvh_proxy = None
+        if annotate != "none":
+            bm_bvh = bmesh.new()
+            bm_bvh.from_mesh(tmp_me)
+            bm_bvh.transform(mw)
+            bvh_proxy = BVHTree.FromBMesh(bm_bvh)
+            bm_bvh.free()
+
+        def _build_tile_annotations(cam_pos_w, is_context_tile):
+            if annotate == "none" or is_context_tile:
+                return None
+            cands = []  # (priority, world_pt, label, color, r)
+            show_pins = ("pin" in annotate)
+            show_verts = ("vert" in annotate)
+            show_faces = ("face" in annotate)
+
+            if show_pins:
+                for pname, pmm in (spec.get("pins_mm") or {}).items():
+                    pw = mw @ mathutils.Vector((pmm[0] / 1000.0, pmm[1] / 1000.0, pmm[2] / 1000.0))
+                    cands.append((0, pw, f"*{pname[:10]}", (0.15, 0.98, 0.92), 3))
+
+            if show_verts:
+                V_lvl = spec["V_lvl"]
+                bset = set(spec["window"].get("border_verts") or [])
+                for vi in spec["win_verts_lvl"]:
+                    pw = mw @ mathutils.Vector((float(V_lvl[vi, 0]), float(V_lvl[vi, 1]), float(V_lvl[vi, 2])))
+                    prio = 2 if vi in bset else 1
+                    col = (1.0, 0.95, 0.25) if vi not in bset else (0.75, 0.85, 1.0)
+                    cands.append((prio, pw, f"v{vi}", col, 2))
+
+            if show_faces:
+                V_lvl = spec["V_lvl"]
+                faces_lvl = spec["faces_lvl"]
+                for fi in spec["win_faces_lvl"]:
+                    pts_f = V_lvl[list(faces_lvl[fi])]
+                    c_obj = pts_f.mean(axis=0)
+                    pw = mw @ mathutils.Vector((float(c_obj[0]), float(c_obj[1]), float(c_obj[2])))
+                    cands.append((1, pw, f"f{fi}", (0.35, 1.0, 0.45), 2))
+
+            cands.sort(key=lambda x: x[0])
+            placed_px = []
+            pts_out = []
+            min_sep2 = 22.0 * 22.0
+            for _prio, pw, lbl, col, rad in cands:
+                ndc = world_to_camera_view(scene, cam_obj, pw)
+                if ndc.z <= 0.0:
+                    continue
+                px = float(ndc.x) * tile_size
+                py = (1.0 - float(ndc.y)) * tile_size
+                if px < 10 or px > tile_size - 38 or py < 24 or py > tile_size - 10:
+                    continue
+                # Occlusion check against proxy mesh
+                if bvh_proxy is not None:
+                    ray_v = pw - cam_pos_w
+                    ray_d = ray_v.length
+                    if ray_d > 1e-5:
+                        hit_loc, _hn, _hi, hit_d = bvh_proxy.ray_cast(cam_pos_w, ray_v / ray_d, ray_d)
+                        if hit_loc is not None and hit_d < ray_d - max(patch_diag * 0.025, 0.0015):
+                            continue
+                if any((px - ox) ** 2 + (py - oy) ** 2 < min_sep2 for ox, oy in placed_px):
+                    continue
+                placed_px.append((px, py))
+                pts_out.append({"x": px, "y": py, "r": rad, "color": col, "label": lbl})
+                if len(pts_out) >= 48:
+                    break
+            return {"points": pts_out} if pts_out else None
+
         tile_paths = []
         labels = []
+        tile_overlays = []
         for idx, (lbl, d_from, up_h, ctr, crn, fl) in enumerate(views):
             dist, _, _ = _fit_camera_along_dir(cam_data, crn, ctr, d_from, up_h, tile_size, tile_size, fill=fl)
-            _aim_camera_with_up(cam_obj, ctr + d_from * dist, ctr, up_h)
+            cam_pos = ctr + d_from * dist
+            _aim_camera_with_up(cam_obj, cam_pos, ctr, up_h)
+            bpy.context.view_layer.update()
             tp = os.path.join(tile_dir, f"lod_{idx}.png")
             scene.render.filepath = tp
             bpy.ops.render.render(write_still=True)
             tile_paths.append(tp)
             labels.append(lbl)
+            tile_overlays.append(_build_tile_annotations(cam_pos, is_context_tile=(lbl == "CONTEXT")))
 
-        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path)
+        out_w, out_h = _compose_contact_sheet(tile_paths, labels, out_path, overlays=tile_overlays)
         return {
             "success": True,
             "window_id": spec["window"]["id"],

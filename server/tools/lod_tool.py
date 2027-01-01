@@ -12,7 +12,7 @@ from ._common import pretty, tag, unknown
 _OPS = [
     "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
     "from_skeleton", "tag", "set_level",
-    "open", "zoom", "up", "read", "edit", "profile", "view", "status", "reset",
+    "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "profile", "view", "status", "reset",
 ]
 
 
@@ -81,7 +81,7 @@ def lod_tool(
     op: Literal[
         "init", "create_box", "loft", "branch", "inset", "loop_cut", "delete_faces", "bridge",
         "from_skeleton", "tag", "set_level",
-        "open", "zoom", "up", "read", "edit", "profile", "view", "status", "reset",
+        "open", "zoom", "up", "read", "edit", "pin", "measure", "loops", "profile", "view", "status", "reset",
     ] = "status",
     target: tag(str, "Target mesh object name (empty = active).") = "",
     name: tag(str, "[create_box/from_skeleton/tag] new object name or region tag name.") = "",
@@ -133,7 +133,16 @@ def lod_tool(
     y_range_mm: tag(str, "[open] optional JSON [ymin, ymax] object-mm spatial face filter.") = "",
     z_range_mm: tag(str, "[open] optional JSON [zmin, zmax] object-mm spatial face filter.") = "",
     around_mm: tag(str, "[open] optional JSON [x,y,z] mm geodesic center for surface patch selection.") = "",
-    radius_mm: tag(float, "[open] geodesic radius in mm around `around_mm`.") = None,
+    around: tag(str, "[open] 'pin:<name>' or JSON [x,y,z] mm geodesic center for surface patch selection.") = "",
+    loop_edge: tag(str, "[open] JSON [v1, v2] to open the quad face strip touching that edge loop.") = "",
+    radius_mm: tag(float, "[open] geodesic radius in mm around `around` / `around_mm`.") = None,
+    pins: tag(str, "[pin] JSON list of {name, pos_mm|vert, mirror_x} landmarks to attach.") = "",
+    pin_action: tag(str, "[pin] set | list | delete | clear (default list).") = "list",
+    pairs: tag(str, "[measure] JSON list of [pinA, pinB] pairs for distance/head-ratio reporting.") = "",
+    creases_path: tag(str, "[edit] JSON dict or list of {edge_path:[v0,v1,...], sharpness} shortest-path edge creases.") = "",
+    annotate: tag(str, "[view] none | verts | faces | pins | verts+pins projected ID callouts on patch tiles.") = "none",
+    show_context: tag(bool, "[view] show other scene meshes dimmed behind/around patch for clearance checks.") = False,
+    context_objects: tag(str, "[view] optional comma-list of specific neighbor meshes to show as context.") = "",
     facing: tag(str, "[open] optional JSON [nx,ny,nz] face normal direction filter.") = "",
     facing_min: tag(float, "[open] minimum dot product with `facing` (default 0.25).") = 0.25,
     expand: tag(int, "[open/zoom] expand face selection by N neighbor rings.") = 0,
@@ -356,6 +365,10 @@ def lod_tool(
             p["z_range_mm"] = _maybe_json(z_range_mm)
         if around_mm:
             p["around_mm"] = _maybe_json(around_mm)
+        if around:
+            p["around"] = _maybe_json(around)
+        if loop_edge:
+            p["loop_edge"] = _maybe_json(loop_edge)
         if radius_mm is not None:
             p["radius_mm"] = radius_mm
         if facing:
@@ -402,6 +415,8 @@ def lod_tool(
             p["crease_line"] = _maybe_json(crease_line)
         if creases:
             p["creases"] = _maybe_json(creases)
+        if creases_path:
+            p["creases_path"] = _maybe_json(creases_path)
         if crease_border is not None:
             p["crease_border"] = crease_border
         d = call_blender("lod_edit", p)
@@ -414,6 +429,24 @@ def lod_tool(
             f"(disp L{d['display_level']}: {d['display_verts']}v/{d['display_faces']}f)"
         )
 
+    if o == "pin":
+        p = {"target": target, "action": pin_action, "mirror_x": mirror_x}
+        if name:
+            p["name"] = name
+        if pins:
+            p["pins"] = _maybe_json(pins)
+        d = call_blender("lod_pin", p)
+        return pretty(d) if not d.get("success") else pretty(d)
+
+    if o == "measure":
+        p = {"target": target, "head_h_mm": head_h_mm}
+        if pairs:
+            p["pairs"] = _maybe_json(pairs)
+        return pretty(call_blender("lod_measure", p))
+
+    if o == "loops":
+        return pretty(call_blender("lod_loops", {"target": target, "level": level, "edge": _maybe_json(edge)}))
+
     if o == "view":
         p = {
             "window_id": window_id,
@@ -421,7 +454,11 @@ def lod_tool(
             "wireframe": wireframe,
             "tile_size": tile_size,
             "samples": samples,
+            "annotate": annotate,
+            "show_context": show_context,
         }
+        if context_objects:
+            p["context_objects"] = context_objects
         if filepath:
             p["filepath"] = filepath
         res = call_blender("lod_focus_sheet", p, timeout=180.0)

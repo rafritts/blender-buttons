@@ -22,7 +22,7 @@ import mathutils
 import numpy as np
 from mathutils import Vector
 
-from . import lod_topo
+from . import lod_pins, lod_topo
 
 _LOD_PROP_KEY = "bb_lod_v1"
 
@@ -1708,8 +1708,18 @@ def lod_open(params):
     faces_param = params.get("faces")
     parent_faces_param = params.get("parent_faces")
     from_selection = bool(params.get("from_selection", False))
+    loop_edge = params.get("loop_edge")
 
-    if from_selection:
+    if loop_edge is not None and len(loop_edge) == 2:
+        ordered_v, _closed, loop_fids = lod_pins.trace_edge_loop(faces, int(loop_edge[0]), int(loop_edge[1]))
+        if not loop_fids:
+            return {"error": f"Edge ({loop_edge[0]}, {loop_edge[1]}) not found at L{level}"}
+        fset = set(loop_fids)
+        if expand > 0:
+            fset = _expand_faces(faces, fset, rings=expand)
+        win_faces = sorted(fset)
+        scope_desc = f"loop({loop_edge[0]}-{loop_edge[1]}:{len(ordered_v)}v)"
+    elif from_selection:
         disp_lvl = int(data.get("display_level", max_level))
         sel_f = []
         if obj.mode == 'EDIT':
@@ -1794,13 +1804,28 @@ def lod_open(params):
     y_rng = params.get("y_range_mm")
     z_rng = params.get("z_range_mm")
     around_mm = params.get("around_mm")
+    around_ref = params.get("around")
     radius_mm = params.get("radius_mm")
     facing_raw = params.get("facing")
     facing_min = float(params.get("facing_min", 0.25))
-    if any(p is not None for p in (x_rng, y_rng, z_rng, around_mm, facing_raw)):
+    if any(p is not None for p in (x_rng, y_rng, z_rng, around_mm, around_ref, facing_raw)):
         eval_f = _evaluate_pyramid(data)
         V_lvl = eval_f["V"][level]
         V_mm = V_lvl * 1000.0
+        # Resolve `around="pin:name"` or `around=[x,y,z]`
+        if around_mm is None and around_ref is not None:
+            if isinstance(around_ref, (list, tuple)) and len(around_ref) == 3:
+                around_mm = list(around_ref)
+            elif isinstance(around_ref, str):
+                pname = around_ref.strip()
+                if pname.startswith("pin:"):
+                    pname = pname[4:]
+                pins_now = lod_pins.eval_all_pins_mm(data, eval_f)
+                if pname not in pins_now:
+                    return {"error": f"Unknown pin '{pname}'. Available pins: {sorted(pins_now.keys())}"}
+                around_mm = pins_now[pname]
+                if radius_mm is None:
+                    radius_mm = 30.0
         f_dir = None
         if facing_raw is not None:
             f_dir = np.array([float(c) for c in facing_raw], dtype=np.float64)
@@ -2175,8 +2200,21 @@ def lod_edit(params):
 
         for spec in cl_list:
             pts_raw = spec.get("points") or []
+            if not pts_raw and spec.get("edge_path"):
+                wp = [int(str(x).lstrip("vV")) for x in spec["edge_path"]]
+                win_face_list = [topo["faces"][fi] for fi in win["faces"]]
+                vpath = lod_pins.shortest_edge_path(V_cur, win_face_list, win_verts, wp)
+                if not vpath:
+                    return {"error": f"crease_line edge_path {wp} could not connect inside window {win['id']}"}
+                pts_raw = [local_mm[vi].tolist() for vi in vpath]
+            elif not pts_raw and spec.get("verts_path"):
+                vpath = [int(str(x).lstrip("vV")) for x in spec["verts_path"]]
+                bad_vp = [vi for vi in vpath if vi not in win_vset]
+                if bad_vp:
+                    return {"error": f"crease_line verts_path outside window {win['id']}: {bad_vp[:6]}"}
+                pts_raw = [local_mm[vi].tolist() for vi in vpath]
             if not pts_raw:
-                return {"error": "crease_line requires non-empty `points` (list of [x,y,z] mm)"}
+                return {"error": "crease_line requires non-empty `points`, `edge_path`, or `verts_path`"}
             poly = np.array([[float(c) for c in pt] for pt in pts_raw], dtype=np.float64)
             radius = max(1e-3, float(spec.get("radius_mm", 6.0)))
             depth = float(spec.get("depth_mm", -2.0))
@@ -2252,7 +2290,18 @@ def lod_edit(params):
             sc_v = gs.get("scale")
 
             # Resolve anchor -> seed vertex IDs + anchor position in local mm
-            if isinstance(anchor, (int, float)) or (isinstance(anchor, str) and anchor.lstrip("vV").isdigit()):
+            if isinstance(anchor, str) and not anchor.lstrip("vV").isdigit():
+                pname = anchor.strip()
+                if pname.startswith("pin:"):
+                    pname = pname[4:]
+                pins_now = lod_pins.eval_all_pins_mm(data, eval_res)
+                if pname not in pins_now:
+                    return {"error": f"grab anchor pin '{pname}' not found. Available: {sorted(pins_now.keys())}"}
+                pt_obj_m = np.array(pins_now[pname], dtype=np.float64) / 1000.0
+                anchor_local_mm = _to_local_mm(np.array([pt_obj_m]), frame)[0]
+                best_vi = min(win_verts, key=lambda vi: float(np.linalg.norm(local_mm[vi] - anchor_local_mm)))
+                seed_vids = [best_vi]
+            elif isinstance(anchor, (int, float)) or (isinstance(anchor, str) and anchor.lstrip("vV").isdigit()):
                 aid = int(str(anchor).lstrip("vV"))
                 if aid not in win_vset:
                     return {"error": f"grab anchor v{aid} is not in open window {win['id']}"}
@@ -2268,7 +2317,7 @@ def lod_edit(params):
                 best_vi = min(win_verts, key=lambda vi: float(np.linalg.norm(local_mm[vi] - anchor_local_mm)))
                 seed_vids = [best_vi]
             else:
-                return {"error": "grab requires `anchor` (vertex ID or [x,y,z] mm)"}
+                return {"error": "grab requires `anchor` (vertex ID, 'pin:name', or [x,y,z] mm)"}
 
             if delta_v is not None:
                 d_arr = np.array([float(x) for x in delta_v], dtype=np.float64)
@@ -2378,13 +2427,36 @@ def lod_edit(params):
                 local_mm[vi] = p
                 edited_vids.add(vi)
 
-    # 8. Semi-sharp Catmull-Clark edge crease edits (`creases` and/or `crease_border`)
+    # 8. Semi-sharp Catmull-Clark edge crease edits (`creases`, `creases_path`, and/or `crease_border`)
     creases_param = params.get("creases")
+    creases_path_param = params.get("creases_path")
     crease_border = params.get("crease_border")
     creased_count = 0
-    if creases_param is not None or crease_border is not None:
+    if creases_param is not None or creases_path_param is not None or crease_border is not None:
         edge_to_idx = topo.get("edge_to_idx") or {}
         lvl_creases = data.setdefault("creases", {}).setdefault(str(lvl), {})
+
+        if creases_path_param is not None:
+            cp_list = [creases_path_param] if isinstance(creases_path_param, dict) else list(creases_path_param)
+            win_face_list = [topo["faces"][fi] for fi in win["faces"]]
+            for cp_spec in cp_list:
+                wp = [int(str(x).lstrip("vV")) for x in (cp_spec.get("edge_path") or cp_spec.get("verts") or [])]
+                sval = max(0.0, float(cp_spec.get("sharpness", 1.5)))
+                if len(wp) < 2:
+                    return {"error": "creases_path requires `edge_path` with >= 2 vertex IDs"}
+                vpath = lod_pins.shortest_edge_path(V_cur, win_face_list, win_verts, wp)
+                if not vpath:
+                    return {"error": f"creases_path {wp} could not connect inside window {win['id']}"}
+                for idx_p in range(len(vpath) - 1):
+                    a, b = vpath[idx_p], vpath[idx_p + 1]
+                    ek = (a, b) if a < b else (b, a)
+                    if ek in edge_to_idx:
+                        ks = f"{ek[0]},{ek[1]}"
+                        if sval <= 1e-6:
+                            lvl_creases.pop(ks, None)
+                        else:
+                            lvl_creases[ks] = round(sval, 4)
+                        creased_count += 1
 
         if crease_border is not None:
             cb_val = max(0.0, float(crease_border))
@@ -2594,7 +2666,20 @@ def get_window_render_spec(window_id=None):
         "faces_disp": faces_disp,
         "highlight_disp_faces": sorted(disp_highlight),
         "frame": win["frame"],
+        "pins_mm": lod_pins.eval_all_pins_mm(data, eval_res),
     }, None
+
+
+def lod_pin(params):
+    return lod_pins.lod_pin(params, _resolve_obj, _load_lod, _save_lod, _evaluate_pyramid)
+
+
+def lod_measure(params):
+    return lod_pins.lod_measure(params, _resolve_obj, _load_lod, _evaluate_pyramid)
+
+
+def lod_loops(params):
+    return lod_pins.lod_loops(params, _resolve_obj, _load_lod, _evaluate_pyramid)
 
 
 def lod_loft(params):
@@ -2639,6 +2724,9 @@ TOOLS = {
     "lod_read": lod_read,
     "lod_edit": lod_edit,
     "lod_profile": lod_profile,
+    "lod_pin": lod_pin,
+    "lod_measure": lod_measure,
+    "lod_loops": lod_loops,
     "lod_status": lod_status,
     "lod_reset": lod_reset,
 }

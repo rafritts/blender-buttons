@@ -58,6 +58,8 @@ LOCK_EXEMPT_TOOLS = (
         "lod_up",
         "lod_read",
         "lod_profile",
+        "lod_measure",
+        "lod_loops",
         "lod_status",
         "lod_reset",
         "lod_focus_sheet",
